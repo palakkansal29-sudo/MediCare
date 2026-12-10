@@ -70,6 +70,11 @@ public class PatientDAO {
             + "email, address, emergency_contact, medical_history, registration_date "
             + "FROM patients ORDER BY patient_id ASC";
 
+    private static final String SELECT_PATIENT_BY_ID_SQL =
+            "SELECT patient_id, full_name, age, gender, blood_group, contact_number, "
+            + "email, address, emergency_contact, medical_history, registration_date "
+            + "FROM patients WHERE patient_id = ?";
+
     private static final String COUNT_PATIENTS_SQL =
             "SELECT COUNT(*) FROM patients";
 
@@ -300,6 +305,27 @@ public class PatientDAO {
      * @return total patient record count
      * @throws SQLException if a database error occurs
      */
+    /**
+     * Retrieves a single patient record from MySQL by primary key.
+     *
+     * @param patientId unique patient ID (must be positive)
+     * @return matching {@link Patient}, or {@code null} if no record exists
+     * @throws SQLException             if a database query error occurs
+     * @throws IllegalArgumentException if {@code patientId <= 0}
+     */
+    public Patient getPatientById(int patientId) throws SQLException {
+        if (patientId <= 0) {
+            throw new IllegalArgumentException("Patient ID must be a positive integer.");
+        }
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement(SELECT_PATIENT_BY_ID_SQL)) {
+            ps.setInt(1, patientId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? mapResultSetToPatient(rs) : null;
+            }
+        }
+    }
+
     public int getPatientCount() throws SQLException {
         try (Connection conn = getConnection();
              PreparedStatement ps = conn.prepareStatement(COUNT_PATIENTS_SQL);
@@ -600,6 +626,9 @@ public class PatientDAO {
                     case 2:
                         handleViewAllPatients();
                         break;
+                    case 3:
+                        handleSearchPatientById(scanner);
+                        break;
                     case 6:
                         System.out.println("Total Registered Patients: " + getPatientCount());
                         break;
@@ -663,6 +692,18 @@ public class PatientDAO {
         System.out.println("\n--- All Registered Patients ---");
         List<Patient> patients = getAllPatients();
         displayPatientsTable(patients);
+    }
+
+    private void handleSearchPatientById(Scanner scanner) throws SQLException {
+        System.out.println("\n--- Search Patient by ID ---");
+        System.out.print("Enter Patient ID: ");
+        int patientId = Integer.parseInt(scanner.nextLine().trim());
+        Patient patient = getPatientById(patientId);
+        if (patient == null) {
+            System.out.println("No patient found with ID: " + patientId);
+        } else {
+            System.out.println(patient.toDetailedProfile());
+        }
     }
 
     private void handleFilterPatients(Scanner scanner) throws SQLException {
