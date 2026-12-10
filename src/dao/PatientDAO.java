@@ -62,6 +62,16 @@ public class PatientDAO {
     private static final String SELECT_REG_DATE_SQL =
             "SELECT registration_date FROM patients WHERE patient_id = ?";
 
+    private static final String UPDATE_PATIENT_SQL =
+            "UPDATE patients SET full_name = ?, age = ?, gender = ?, blood_group = ?, "
+            + "contact_number = ?, email = ?, address = ?, emergency_contact = ?, "
+            + "medical_history = ? WHERE patient_id = ?";
+
+    private static final String CHECK_DUPLICATE_FOR_UPDATE_SQL =
+            "SELECT patient_id FROM patients WHERE patient_id <> ? "
+            + "AND (contact_number = ? OR (? IS NOT NULL AND ? <> '' AND LOWER(email) = LOWER(?))) "
+            + "LIMIT 1";
+
     private static final String EXISTS_BY_ID_SQL =
             "SELECT 1 FROM patients WHERE patient_id = ? LIMIT 1";
 
@@ -286,6 +296,90 @@ public class PatientDAO {
      * @return {@code true} if the patient exists, {@code false} otherwise
      * @throws SQLException if a database error occurs
      */
+    /**
+     * Updates an existing patient's record inside a JDBC transaction.
+     * Verifies existence first, rejects duplicate contact/email conflicts with other
+     * patients, and updates only the row matching {@code patient.getPatientId()}.
+     *
+     * @param patient updated patient state with valid {@code patientId}
+     * @return {@code true} if the record existed and was updated, {@code false} if not found
+     * @throws SQLException             if a database error occurs
+     * @throws IllegalArgumentException if {@code patient} is null or ID is non-positive
+     * @throws HospitalException        if updated contact/email conflicts with another patient
+     */
+    public boolean updatePatient(Patient patient) throws SQLException {
+        if (patient == null || patient.getPatientId() <= 0) {
+            throw new IllegalArgumentException("Valid patient with positive ID is required for update.");
+        }
+
+        Connection conn = null;
+        boolean originalAutoCommit = true;
+        try {
+            conn = getConnection();
+            originalAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+
+            if (!existsInConnection(conn, patient.getPatientId())) {
+                conn.rollback();
+                return false;
+            }
+
+            if (isDuplicateForOtherPatient(conn, patient.getPatientId(),
+                    patient.getContactNumber(), patient.getEmail())) {
+                throw new HospitalException(
+                        "Another patient already uses this contact number or email.");
+            }
+
+            int updatedRows;
+            try (PreparedStatement ps = conn.prepareStatement(UPDATE_PATIENT_SQL)) {
+                ps.setString(1, patient.getFullName().trim());
+                ps.setInt(2, patient.getAge());
+                ps.setString(3, safeRequired(patient.getGender(), "Other"));
+                setNullableString(ps, 4, patient.getBloodGroup());
+                ps.setString(5, patient.getContactNumber().trim());
+                setNullableString(ps, 6, patient.getEmail());
+                setNullableString(ps, 7, patient.getAddress());
+                setNullableString(ps, 8, patient.getEmergencyContact());
+                setNullableString(ps, 9, patient.getMedicalHistory());
+                ps.setInt(10, patient.getPatientId());
+                updatedRows = ps.executeUpdate();
+            }
+
+            conn.commit();
+            return updatedRows > 0;
+        } catch (SQLException | RuntimeException ex) {
+            rollbackQuietly(conn);
+            throw ex;
+        } finally {
+            restoreAndClose(conn, originalAutoCommit);
+        }
+    }
+
+    private boolean existsInConnection(Connection conn, int patientId) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(EXISTS_BY_ID_SQL)) {
+            ps.setInt(1, patientId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    private boolean isDuplicateForOtherPatient(Connection conn, int patientId,
+                                               String contactNumber, String email) throws SQLException {
+        String cleanPhone = contactNumber != null ? contactNumber.trim() : "";
+        String cleanEmail = email != null ? email.trim() : "";
+        try (PreparedStatement ps = conn.prepareStatement(CHECK_DUPLICATE_FOR_UPDATE_SQL)) {
+            ps.setInt(1, patientId);
+            ps.setString(2, cleanPhone);
+            ps.setString(3, cleanEmail);
+            ps.setString(4, cleanEmail);
+            ps.setString(5, cleanEmail);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
     public boolean isPatientIdExists(int patientId) throws SQLException {
         if (patientId <= 0) {
             return false;
@@ -629,6 +723,9 @@ public class PatientDAO {
                     case 3:
                         handleSearchPatientById(scanner);
                         break;
+                    case 4:
+                        handleUpdatePatient(scanner);
+                        break;
                     case 6:
                         System.out.println("Total Registered Patients: " + getPatientCount());
                         break;
@@ -703,6 +800,82 @@ public class PatientDAO {
             System.out.println("No patient found with ID: " + patientId);
         } else {
             System.out.println(patient.toDetailedProfile());
+        }
+    }
+
+    private void handleUpdatePatient(Scanner scanner) throws SQLException {
+        System.out.println("\n--- Update Patient ---");
+        System.out.print("Enter Patient ID to update: ");
+        int patientId = Integer.parseInt(scanner.nextLine().trim());
+
+        Patient existing = getPatientById(patientId);
+        if (existing == null) {
+            System.out.println("Patient with ID " + patientId + " does not exist.");
+            return;
+        }
+
+        System.out.println("Current Record:");
+        System.out.println(existing.toDetailedProfile());
+        System.out.println("Press Enter to keep the existing value for any field.");
+
+        System.out.print("Full Name [" + existing.getFullName() + "]: ");
+        String fullName = scanner.nextLine().trim();
+        if (!fullName.isEmpty()) {
+            existing.setFullName(fullName);
+        }
+
+        System.out.print("Age [" + existing.getAge() + "]: ");
+        String ageInput = scanner.nextLine().trim();
+        if (!ageInput.isEmpty()) {
+            existing.setAge(Integer.parseInt(ageInput));
+        }
+
+        System.out.print("Gender [" + existing.getGender() + "]: ");
+        String gender = scanner.nextLine().trim();
+        if (!gender.isEmpty()) {
+            existing.setGender(gender);
+        }
+
+        System.out.print("Blood Group [" + existing.getBloodGroup() + "]: ");
+        String bloodGroup = scanner.nextLine().trim();
+        if (!bloodGroup.isEmpty()) {
+            existing.setBloodGroup(bloodGroup.toUpperCase());
+        }
+
+        System.out.print("Contact Number [" + existing.getContactNumber() + "]: ");
+        String contact = scanner.nextLine().trim();
+        if (!contact.isEmpty()) {
+            existing.setContactNumber(contact);
+        }
+
+        System.out.print("Email [" + existing.getEmail() + "]: ");
+        String email = scanner.nextLine().trim();
+        if (!email.isEmpty()) {
+            existing.setEmail(email);
+        }
+
+        System.out.print("Address [" + existing.getAddress() + "]: ");
+        String address = scanner.nextLine().trim();
+        if (!address.isEmpty()) {
+            existing.setAddress(address);
+        }
+
+        System.out.print("Emergency Contact [" + existing.getEmergencyContact() + "]: ");
+        String emergency = scanner.nextLine().trim();
+        if (!emergency.isEmpty()) {
+            existing.setEmergencyContact(emergency);
+        }
+
+        System.out.print("Medical History [" + existing.getMedicalHistory() + "]: ");
+        String history = scanner.nextLine().trim();
+        if (!history.isEmpty()) {
+            existing.setMedicalHistory(history);
+        }
+
+        if (updatePatient(existing)) {
+            System.out.println("Patient ID " + patientId + " updated successfully.");
+        } else {
+            System.out.println("Update failed: Patient ID " + patientId + " no longer exists.");
         }
     }
 
