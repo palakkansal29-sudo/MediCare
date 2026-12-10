@@ -19,7 +19,14 @@ import java.sql.Statement;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
 import java.util.Properties;
+import java.util.stream.Collectors;
 import java.util.Scanner;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -57,6 +64,11 @@ public class PatientDAO {
 
     private static final String EXISTS_BY_ID_SQL =
             "SELECT 1 FROM patients WHERE patient_id = ? LIMIT 1";
+
+    private static final String SELECT_ALL_PATIENTS_SQL =
+            "SELECT patient_id, full_name, age, gender, blood_group, contact_number, "
+            + "email, address, emergency_contact, medical_history, registration_date "
+            + "FROM patients ORDER BY patient_id ASC";
 
     private static final String COUNT_PATIENTS_SQL =
             "SELECT COUNT(*) FROM patients";
@@ -296,6 +308,155 @@ public class PatientDAO {
         }
     }
 
+    /**
+     * Retrieves all registered patients from MySQL ordered by {@code patient_id}.
+     *
+     * @return list of all {@link Patient} records (empty list if none exist)
+     * @throws SQLException if a database query error occurs
+     */
+    public List<Patient> getAllPatients() throws SQLException {
+        List<Patient> patients = new ArrayList<>();
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement(SELECT_ALL_PATIENTS_SQL);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                patients.add(mapResultSetToPatient(rs));
+            }
+        }
+        return patients;
+    }
+
+    /**
+     * Filters patients by blood group using the Java Stream API.
+     *
+     * @param bloodGroup target blood group (e.g., {@code O+})
+     * @return matching patients
+     * @throws SQLException if database retrieval fails
+     */
+    public List<Patient> filterPatientsByBloodGroup(String bloodGroup) throws SQLException {
+        if (bloodGroup == null || bloodGroup.trim().isEmpty()) {
+            return Collections.emptyList();
+        }
+        String target = bloodGroup.trim();
+        return getAllPatients().stream()
+                .filter(p -> p.getBloodGroup() != null && p.getBloodGroup().equalsIgnoreCase(target))
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Filters patients whose age falls within {@code [minAge, maxAge]} inclusive.
+     *
+     * @param minAge minimum age
+     * @param maxAge maximum age
+     * @return matching patients
+     * @throws SQLException if database retrieval fails
+     */
+    public List<Patient> filterPatientsByAgeRange(int minAge, int maxAge) throws SQLException {
+        return getAllPatients().stream()
+                .filter(p -> p.getAge() >= minAge && p.getAge() <= maxAge)
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Filters patients by gender using a case-insensitive stream predicate.
+     *
+     * @param gender target gender
+     * @return matching patients
+     * @throws SQLException if database retrieval fails
+     */
+    public List<Patient> filterPatientsByGender(String gender) throws SQLException {
+        if (gender == null || gender.trim().isEmpty()) {
+            return Collections.emptyList();
+        }
+        String target = gender.trim();
+        return getAllPatients().stream()
+                .filter(p -> p.getGender() != null && p.getGender().equalsIgnoreCase(target))
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Returns all patients sorted alphabetically by full name using {@link Patient#compareTo(Patient)}.
+     *
+     * @return sorted list of patients
+     * @throws SQLException if database retrieval fails
+     */
+    public List<Patient> sortPatientsByName() throws SQLException {
+        List<Patient> patients = getAllPatients();
+        Collections.sort(patients);
+        return patients;
+    }
+
+    /**
+     * Returns all patients sorted by age ascending, then patient ID ascending.
+     *
+     * @return sorted list of patients
+     * @throws SQLException if database retrieval fails
+     */
+    public List<Patient> sortPatientsByAge() throws SQLException {
+        return getAllPatients().stream()
+                .sorted(Comparator.comparingInt(Patient::getAge).thenComparingInt(Patient::getPatientId))
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Aggregates patient counts grouped by blood group using Stream collectors.
+     *
+     * @return map of blood group to patient count
+     * @throws SQLException if database retrieval fails
+     */
+    public Map<String, Long> countPatientsByBloodGroup() throws SQLException {
+        return getAllPatients().stream()
+                .collect(Collectors.groupingBy(
+                        p -> (p.getBloodGroup() == null || p.getBloodGroup().trim().isEmpty())
+                                ? "Unspecified"
+                                : p.getBloodGroup().trim().toUpperCase(),
+                        Collectors.counting()));
+    }
+
+    /**
+     * Prints a formatted tabular view of patients with masked sensitive contact data.
+     *
+     * @param patients list of patients to render
+     */
+    public static void displayPatientsTable(List<Patient> patients) {
+        if (patients == null || patients.isEmpty()) {
+            System.out.println("No patient records found in the database.");
+            return;
+        }
+
+        String divider = "+------+----------------------+-----+--------+-------+----------------+---------------------+";
+        System.out.println(divider);
+        System.out.printf("| %-4s | %-20s | %-3s | %-6s | %-5s | %-14s | %-19s |%n",
+                "ID", "Full Name", "Age", "Gender", "Blood", "Contact", "Registration Date");
+        System.out.println(divider);
+
+        Iterator<Patient> iterator = patients.iterator();
+        while (iterator.hasNext()) {
+            Patient p = iterator.next();
+            System.out.printf("| %-4d | %-20s | %-3d | %-6s | %-5s | %-14s | %-19s |%n",
+                    p.getPatientId(),
+                    truncate(p.getFullName(), 20),
+                    p.getAge(),
+                    truncate(p.getGender(), 6),
+                    truncate(p.getBloodGroup(), 5),
+                    truncate(Patient.maskContact(p.getContactNumber()), 14),
+                    truncate(p.getRegistrationDate(), 19));
+        }
+        System.out.println(divider);
+        System.out.println("Displayed Records: " + patients.size());
+    }
+
+    private static String truncate(String value, int maxLength) {
+        if (value == null || value.trim().isEmpty()) {
+            return "N/A";
+        }
+        String trimmed = value.trim();
+        if (trimmed.length() <= maxLength) {
+            return trimmed;
+        }
+        return trimmed.substring(0, Math.max(0, maxLength - 3)) + "...";
+    }
+
     private boolean isDuplicatePatient(Connection conn, String contactNumber, String email) throws SQLException {
         String cleanPhone = contactNumber != null ? contactNumber.trim() : "";
         String cleanEmail = email != null ? email.trim() : "";
@@ -436,8 +597,17 @@ public class PatientDAO {
                     case 1:
                         handleRegisterPatient(scanner);
                         break;
+                    case 2:
+                        handleViewAllPatients();
+                        break;
                     case 6:
                         System.out.println("Total Registered Patients: " + getPatientCount());
+                        break;
+                    case 7:
+                        handleFilterPatients(scanner);
+                        break;
+                    case 8:
+                        handleSortPatients(scanner);
                         break;
                     default:
                         System.out.println("Invalid choice. Please select a valid option.");
@@ -487,5 +657,73 @@ public class PatientDAO {
         System.out.println("Patient registered successfully!");
         System.out.println("Generated Patient ID : " + saved.getPatientId());
         System.out.println("Registration Date    : " + saved.getRegistrationDate());
+    }
+
+    private void handleViewAllPatients() throws SQLException {
+        System.out.println("\n--- All Registered Patients ---");
+        List<Patient> patients = getAllPatients();
+        displayPatientsTable(patients);
+    }
+
+    private void handleFilterPatients(Scanner scanner) throws SQLException {
+        System.out.println("\n--- Filter Patients ---");
+        System.out.println("1. By Blood Group");
+        System.out.println("2. By Age Range");
+        System.out.println("3. By Gender");
+        System.out.println("4. Summary Count by Blood Group");
+        System.out.print("Select filter option: ");
+        int option = Integer.parseInt(scanner.nextLine().trim());
+
+        switch (option) {
+            case 1:
+                System.out.print("Enter Blood Group (e.g., O+): ");
+                displayPatientsTable(filterPatientsByBloodGroup(scanner.nextLine().trim()));
+                break;
+            case 2:
+                System.out.print("Minimum Age: ");
+                int minAge = Integer.parseInt(scanner.nextLine().trim());
+                System.out.print("Maximum Age: ");
+                int maxAge = Integer.parseInt(scanner.nextLine().trim());
+                displayPatientsTable(filterPatientsByAgeRange(minAge, maxAge));
+                break;
+            case 3:
+                System.out.print("Enter Gender (Male/Female/Other): ");
+                displayPatientsTable(filterPatientsByGender(scanner.nextLine().trim()));
+                break;
+            case 4:
+                Map<String, Long> summary = countPatientsByBloodGroup();
+                if (summary.isEmpty()) {
+                    System.out.println("No patient records found in the database.");
+                } else {
+                    summary.forEach((group, count) ->
+                            System.out.println("  " + group + " : " + count + " patient(s)"));
+                }
+                break;
+            default:
+                System.out.println("Invalid filter option.");
+        }
+    }
+
+    private void handleSortPatients(Scanner scanner) throws SQLException {
+        System.out.println("\n--- Sort Patients ---");
+        System.out.println("1. Sort by Full Name (A-Z)");
+        System.out.println("2. Sort by Age (Ascending)");
+        System.out.println("3. Sort by Patient ID (Default)");
+        System.out.print("Select sort option: ");
+        int option = Integer.parseInt(scanner.nextLine().trim());
+
+        switch (option) {
+            case 1:
+                displayPatientsTable(sortPatientsByName());
+                break;
+            case 2:
+                displayPatientsTable(sortPatientsByAge());
+                break;
+            case 3:
+                displayPatientsTable(getAllPatients());
+                break;
+            default:
+                System.out.println("Invalid sort option.");
+        }
     }
 }
