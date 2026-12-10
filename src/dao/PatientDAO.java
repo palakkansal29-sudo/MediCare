@@ -15,6 +15,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLIntegrityConstraintViolationException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.sql.Types;
@@ -71,6 +72,9 @@ public class PatientDAO {
             "SELECT patient_id FROM patients WHERE patient_id <> ? "
             + "AND (contact_number = ? OR (? IS NOT NULL AND ? <> '' AND LOWER(email) = LOWER(?))) "
             + "LIMIT 1";
+
+    private static final String DELETE_PATIENT_SQL =
+            "DELETE FROM patients WHERE patient_id = ?";
 
     private static final String EXISTS_BY_ID_SQL =
             "SELECT 1 FROM patients WHERE patient_id = ? LIMIT 1";
@@ -377,6 +381,55 @@ public class PatientDAO {
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next();
             }
+        }
+    }
+
+    /**
+     * Deletes a patient record by ID inside a JDBC transaction.
+     * Verifies existence before deletion and handles nonexistent IDs or
+     * referential integrity constraints safely.
+     *
+     * @param patientId primary key of the patient to delete
+     * @return {@code true} if deleted, {@code false} if the patient does not exist
+     * @throws SQLException             if a database error occurs
+     * @throws IllegalArgumentException if {@code patientId <= 0}
+     * @throws HospitalException        if dependent records prevent deletion
+     */
+    public boolean deletePatient(int patientId) throws SQLException {
+        if (patientId <= 0) {
+            throw new IllegalArgumentException("Patient ID must be a positive integer.");
+        }
+
+        Connection conn = null;
+        boolean originalAutoCommit = true;
+        try {
+            conn = getConnection();
+            originalAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+
+            if (!existsInConnection(conn, patientId)) {
+                conn.rollback();
+                return false;
+            }
+
+            int deletedRows;
+            try (PreparedStatement ps = conn.prepareStatement(DELETE_PATIENT_SQL)) {
+                ps.setInt(1, patientId);
+                deletedRows = ps.executeUpdate();
+            }
+
+            conn.commit();
+            return deletedRows > 0;
+        } catch (SQLIntegrityConstraintViolationException ex) {
+            rollbackQuietly(conn);
+            throw new HospitalException(
+                    "Cannot delete Patient ID " + patientId
+                    + " because linked hospital records (appointments/billing) reference this patient.");
+        } catch (SQLException | RuntimeException ex) {
+            rollbackQuietly(conn);
+            throw ex;
+        } finally {
+            restoreAndClose(conn, originalAutoCommit);
         }
     }
 
@@ -726,6 +779,9 @@ public class PatientDAO {
                     case 4:
                         handleUpdatePatient(scanner);
                         break;
+                    case 5:
+                        handleDeletePatient(scanner);
+                        break;
                     case 6:
                         System.out.println("Total Registered Patients: " + getPatientCount());
                         break;
@@ -783,6 +839,33 @@ public class PatientDAO {
         System.out.println("Patient registered successfully!");
         System.out.println("Generated Patient ID : " + saved.getPatientId());
         System.out.println("Registration Date    : " + saved.getRegistrationDate());
+    }
+
+    private void handleDeletePatient(Scanner scanner) throws SQLException {
+        System.out.println("\n--- Delete Patient ---");
+        System.out.print("Enter Patient ID to delete: ");
+        int patientId = Integer.parseInt(scanner.nextLine().trim());
+
+        Patient existing = getPatientById(patientId);
+        if (existing == null) {
+            System.out.println("Patient with ID " + patientId + " does not exist.");
+            return;
+        }
+
+        System.out.println("Target Record: " + existing);
+        System.out.print("Are you sure you want to delete this patient? (yes/no): ");
+        String confirm = scanner.nextLine().trim();
+
+        if (!confirm.equalsIgnoreCase("yes") && !confirm.equalsIgnoreCase("y")) {
+            System.out.println("Deletion cancelled.");
+            return;
+        }
+
+        if (deletePatient(patientId)) {
+            System.out.println("Patient ID " + patientId + " deleted successfully.");
+        } else {
+            System.out.println("Deletion failed: Patient ID " + patientId + " no longer exists.");
+        }
     }
 
     private void handleViewAllPatients() throws SQLException {
