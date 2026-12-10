@@ -2,6 +2,7 @@ package dao;
 
 import exception.HospitalException;
 import model.Patient;
+import validation.PatientValidator;
 
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -16,6 +17,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
+import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTimeoutException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.sql.Types;
@@ -26,6 +30,7 @@ import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Properties;
 import java.util.stream.Collectors;
 import java.util.Scanner;
@@ -56,8 +61,8 @@ public class PatientDAO {
             + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
     private static final String CHECK_DUPLICATE_SQL =
-            "SELECT patient_id FROM patients "
-            + "WHERE contact_number = ? OR (? IS NOT NULL AND ? <> '' AND LOWER(email) = LOWER(?)) "
+            "SELECT patient_id FROM patients WHERE patient_id <> ? "
+            + "AND (contact_number = ? OR (? IS NOT NULL AND ? <> '' AND LOWER(email) = LOWER(?))) "
             + "LIMIT 1";
 
     private static final String SELECT_REG_DATE_SQL =
@@ -67,11 +72,6 @@ public class PatientDAO {
             "UPDATE patients SET full_name = ?, age = ?, gender = ?, blood_group = ?, "
             + "contact_number = ?, email = ?, address = ?, emergency_contact = ?, "
             + "medical_history = ? WHERE patient_id = ?";
-
-    private static final String CHECK_DUPLICATE_FOR_UPDATE_SQL =
-            "SELECT patient_id FROM patients WHERE patient_id <> ? "
-            + "AND (contact_number = ? OR (? IS NOT NULL AND ? <> '' AND LOWER(email) = LOWER(?))) "
-            + "LIMIT 1";
 
     private static final String DELETE_PATIENT_SQL =
             "DELETE FROM patients WHERE patient_id = ?";
@@ -225,15 +225,7 @@ public class PatientDAO {
      * @throws HospitalException if required patient data is missing or duplicates an existing record
      */
     public Patient registerPatient(Patient patient) throws SQLException {
-        if (patient == null) {
-            throw new HospitalException("Patient details cannot be null.");
-        }
-        if (patient.getFullName() == null || patient.getFullName().trim().isEmpty()) {
-            throw new HospitalException("Patient full name is required.");
-        }
-        if (patient.getContactNumber() == null || patient.getContactNumber().trim().isEmpty()) {
-            throw new HospitalException("Patient contact number is required.");
-        }
+        PatientValidator.validatePatient(patient);
 
         Connection conn = null;
         boolean originalAutoCommit = true;
@@ -242,22 +234,14 @@ public class PatientDAO {
             originalAutoCommit = conn.getAutoCommit();
             conn.setAutoCommit(false);
 
-            if (isDuplicatePatient(conn, patient.getContactNumber(), patient.getEmail())) {
+            if (hasDuplicateContactOrEmail(conn, 0, patient.getContactNumber(), patient.getEmail())) {
                 throw new HospitalException(
                         "A patient with this contact number or email is already registered.");
             }
 
             int generatedId;
             try (PreparedStatement ps = conn.prepareStatement(INSERT_PATIENT_SQL, Statement.RETURN_GENERATED_KEYS)) {
-                ps.setString(1, patient.getFullName().trim());
-                ps.setInt(2, patient.getAge());
-                ps.setString(3, safeRequired(patient.getGender(), "Other"));
-                setNullableString(ps, 4, patient.getBloodGroup());
-                ps.setString(5, patient.getContactNumber().trim());
-                setNullableString(ps, 6, patient.getEmail());
-                setNullableString(ps, 7, patient.getAddress());
-                setNullableString(ps, 8, patient.getEmergencyContact());
-                setNullableString(ps, 9, patient.getMedicalHistory());
+                bindPatientFields(ps, patient);
 
                 int affectedRows = ps.executeUpdate();
                 if (affectedRows == 0) {
@@ -294,13 +278,6 @@ public class PatientDAO {
     }
 
     /**
-     * Checks whether a patient with the specified ID exists in MySQL.
-     *
-     * @param patientId patient primary key
-     * @return {@code true} if the patient exists, {@code false} otherwise
-     * @throws SQLException if a database error occurs
-     */
-    /**
      * Updates an existing patient's record inside a JDBC transaction.
      * Verifies existence first, rejects duplicate contact/email conflicts with other
      * patients, and updates only the row matching {@code patient.getPatientId()}.
@@ -312,9 +289,11 @@ public class PatientDAO {
      * @throws HospitalException        if updated contact/email conflicts with another patient
      */
     public boolean updatePatient(Patient patient) throws SQLException {
-        if (patient == null || patient.getPatientId() <= 0) {
-            throw new IllegalArgumentException("Valid patient with positive ID is required for update.");
+        if (patient == null) {
+            throw new IllegalArgumentException("Patient details cannot be null.");
         }
+        PatientValidator.validatePatientId(patient.getPatientId());
+        PatientValidator.validatePatient(patient);
 
         Connection conn = null;
         boolean originalAutoCommit = true;
@@ -328,7 +307,7 @@ public class PatientDAO {
                 return false;
             }
 
-            if (isDuplicateForOtherPatient(conn, patient.getPatientId(),
+            if (hasDuplicateContactOrEmail(conn, patient.getPatientId(),
                     patient.getContactNumber(), patient.getEmail())) {
                 throw new HospitalException(
                         "Another patient already uses this contact number or email.");
@@ -336,15 +315,7 @@ public class PatientDAO {
 
             int updatedRows;
             try (PreparedStatement ps = conn.prepareStatement(UPDATE_PATIENT_SQL)) {
-                ps.setString(1, patient.getFullName().trim());
-                ps.setInt(2, patient.getAge());
-                ps.setString(3, safeRequired(patient.getGender(), "Other"));
-                setNullableString(ps, 4, patient.getBloodGroup());
-                ps.setString(5, patient.getContactNumber().trim());
-                setNullableString(ps, 6, patient.getEmail());
-                setNullableString(ps, 7, patient.getAddress());
-                setNullableString(ps, 8, patient.getEmergencyContact());
-                setNullableString(ps, 9, patient.getMedicalHistory());
+                bindPatientFields(ps, patient);
                 ps.setInt(10, patient.getPatientId());
                 updatedRows = ps.executeUpdate();
             }
@@ -359,6 +330,18 @@ public class PatientDAO {
         }
     }
 
+    private void bindPatientFields(PreparedStatement ps, Patient patient) throws SQLException {
+        ps.setString(1, patient.getFullName().trim());
+        ps.setInt(2, patient.getAge());
+        ps.setString(3, safeRequired(patient.getGender(), "Other"));
+        setNullableString(ps, 4, patient.getBloodGroup());
+        ps.setString(5, patient.getContactNumber().trim());
+        setNullableString(ps, 6, patient.getEmail());
+        setNullableString(ps, 7, patient.getAddress());
+        setNullableString(ps, 8, patient.getEmergencyContact());
+        setNullableString(ps, 9, patient.getMedicalHistory());
+    }
+
     private boolean existsInConnection(Connection conn, int patientId) throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement(EXISTS_BY_ID_SQL)) {
             ps.setInt(1, patientId);
@@ -368,12 +351,12 @@ public class PatientDAO {
         }
     }
 
-    private boolean isDuplicateForOtherPatient(Connection conn, int patientId,
+    private boolean hasDuplicateContactOrEmail(Connection conn, int excludedPatientId,
                                                String contactNumber, String email) throws SQLException {
         String cleanPhone = contactNumber != null ? contactNumber.trim() : "";
         String cleanEmail = email != null ? email.trim() : "";
-        try (PreparedStatement ps = conn.prepareStatement(CHECK_DUPLICATE_FOR_UPDATE_SQL)) {
-            ps.setInt(1, patientId);
+        try (PreparedStatement ps = conn.prepareStatement(CHECK_DUPLICATE_SQL)) {
+            ps.setInt(1, excludedPatientId);
             ps.setString(2, cleanPhone);
             ps.setString(3, cleanEmail);
             ps.setString(4, cleanEmail);
@@ -396,9 +379,7 @@ public class PatientDAO {
      * @throws HospitalException        if dependent records prevent deletion
      */
     public boolean deletePatient(int patientId) throws SQLException {
-        if (patientId <= 0) {
-            throw new IllegalArgumentException("Patient ID must be a positive integer.");
-        }
+        PatientValidator.validatePatientId(patientId);
 
         Connection conn = null;
         boolean originalAutoCommit = true;
@@ -433,6 +414,13 @@ public class PatientDAO {
         }
     }
 
+    /**
+     * Checks whether a patient with the specified ID exists in MySQL.
+     *
+     * @param patientId patient primary key
+     * @return {@code true} if the patient exists, {@code false} otherwise
+     * @throws SQLException if a database error occurs
+     */
     public boolean isPatientIdExists(int patientId) throws SQLException {
         if (patientId <= 0) {
             return false;
@@ -447,12 +435,6 @@ public class PatientDAO {
     }
 
     /**
-     * Returns the total number of registered patients in MySQL.
-     *
-     * @return total patient record count
-     * @throws SQLException if a database error occurs
-     */
-    /**
      * Retrieves a single patient record from MySQL by primary key.
      *
      * @param patientId unique patient ID (must be positive)
@@ -461,9 +443,7 @@ public class PatientDAO {
      * @throws IllegalArgumentException if {@code patientId <= 0}
      */
     public Patient getPatientById(int patientId) throws SQLException {
-        if (patientId <= 0) {
-            throw new IllegalArgumentException("Patient ID must be a positive integer.");
-        }
+        PatientValidator.validatePatientId(patientId);
         try (Connection conn = getConnection();
              PreparedStatement ps = conn.prepareStatement(SELECT_PATIENT_BY_ID_SQL)) {
             ps.setInt(1, patientId);
@@ -473,6 +453,12 @@ public class PatientDAO {
         }
     }
 
+    /**
+     * Returns the total number of registered patients in MySQL.
+     *
+     * @return total patient record count
+     * @throws SQLException if a database error occurs
+     */
     public int getPatientCount() throws SQLException {
         try (Connection conn = getConnection();
              PreparedStatement ps = conn.prepareStatement(COUNT_PATIENTS_SQL);
@@ -525,6 +511,11 @@ public class PatientDAO {
      * @throws SQLException if database retrieval fails
      */
     public List<Patient> filterPatientsByAgeRange(int minAge, int maxAge) throws SQLException {
+        PatientValidator.validateAge(minAge);
+        PatientValidator.validateAge(maxAge);
+        if (minAge > maxAge) {
+            throw new IllegalArgumentException("Minimum age cannot exceed maximum age.");
+        }
         return getAllPatients().stream()
                 .filter(p -> p.getAge() >= minAge && p.getAge() <= maxAge)
                 .collect(Collectors.toList());
@@ -630,19 +621,6 @@ public class PatientDAO {
         return trimmed.substring(0, Math.max(0, maxLength - 3)) + "...";
     }
 
-    private boolean isDuplicatePatient(Connection conn, String contactNumber, String email) throws SQLException {
-        String cleanPhone = contactNumber != null ? contactNumber.trim() : "";
-        String cleanEmail = email != null ? email.trim() : "";
-        try (PreparedStatement ps = conn.prepareStatement(CHECK_DUPLICATE_SQL)) {
-            ps.setString(1, cleanPhone);
-            ps.setString(2, cleanEmail);
-            ps.setString(3, cleanEmail);
-            ps.setString(4, cleanEmail);
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next();
-            }
-        }
-    }
 
     /**
      * Maps the current row of a {@link ResultSet} into a {@link Patient} object.
@@ -749,15 +727,13 @@ public class PatientDAO {
             System.out.println("7. Filter Patients");
             System.out.println("8. Sort Patients");
             System.out.println("9. Return to Main Menu");
-            System.out.print("Enter your choice: ");
 
-            String rawChoice = scanner.nextLine().trim();
             int choice;
             try {
-                choice = Integer.parseInt(rawChoice);
-            } catch (NumberFormatException ex) {
-                System.out.println("Invalid menu choice. Please enter a number between 1 and 9.");
-                continue;
+                choice = PatientValidator.readIntInRange(scanner, "Enter your choice (1-9): ", 1, 9);
+            } catch (IllegalArgumentException ex) {
+                System.out.println("Menu aborted: " + ex.getMessage());
+                return;
             }
 
             if (choice == 9) {
@@ -794,43 +770,53 @@ public class PatientDAO {
                     default:
                         System.out.println("Invalid choice. Please select a valid option.");
                 }
+            } catch (SQLTimeoutException | SQLNonTransientConnectionException | SQLRecoverableException ex) {
+                LOGGER.warning("MySQL connection failure [SQLState=" + ex.getSQLState() + ", code=" + ex.getErrorCode() + "]: " + ex.getMessage());
+                LOGGER.log(Level.FINE, "Connection exception stack trace", ex);
+                System.out.println("Database connection unavailable. Please verify MySQL Server is running and credentials are configured.");
+            } catch (SQLIntegrityConstraintViolationException ex) {
+                LOGGER.warning("Database constraint violation [SQLState=" + ex.getSQLState() + ", code=" + ex.getErrorCode() + "]: " + ex.getMessage());
+                LOGGER.log(Level.FINE, "Constraint violation stack trace", ex);
+                System.out.println("Data conflict: Operation violates database uniqueness or referential constraints.");
             } catch (SQLException ex) {
-                LOGGER.log(Level.WARNING, "Database error during patient operation", ex);
-                System.out.println("Database error: " + ex.getMessage());
-            } catch (HospitalException | IllegalArgumentException ex) {
-                System.out.println("Operation failed: " + ex.getMessage());
+                LOGGER.warning("SQL failure [SQLState=" + ex.getSQLState() + ", code=" + ex.getErrorCode() + "]: " + ex.getMessage());
+                LOGGER.log(Level.FINE, "SQL exception stack trace", ex);
+                System.out.println("Database operation failed: " + formatFriendlySqlMessage(ex));
+            } catch (HospitalException | IllegalArgumentException | NoSuchElementException ex) {
+                System.out.println("Validation / Operation Error: " + ex.getMessage());
             }
         }
     }
 
+    private static String formatFriendlySqlMessage(SQLException ex) {
+        String msg = ex.getMessage();
+        if (msg == null || msg.trim().isEmpty()) {
+            return "Unexpected SQL error (code " + ex.getErrorCode() + ").";
+        }
+        return msg;
+    }
+
     private void handleRegisterPatient(Scanner scanner) throws SQLException {
         System.out.println("\n--- Register New Patient ---");
-        System.out.print("Full Name: ");
-        String fullName = scanner.nextLine().trim();
+        String fullName = PatientValidator.readValidatedField(
+                scanner, "Full Name: ", PatientValidator::validateFullName);
+        int age = PatientValidator.readValidatedAge(scanner, "Age (1-120): ");
+        String gender = PatientValidator.readValidatedField(
+                scanner, "Gender (Male/Female/Other): ", PatientValidator::validateGender);
+        String bloodGroup = PatientValidator.readValidatedField(
+                scanner, "Blood Group (A+, A-, B+, B-, AB+, AB-, O+, O-): ", PatientValidator::validateBloodGroup);
+        String contactNumber = PatientValidator.readValidatedField(
+                scanner, "Contact Number: ", PatientValidator::validateContactNumber);
+        String email = PatientValidator.readValidatedField(
+                scanner, "Email: ", PatientValidator::validateEmail);
+        String address = PatientValidator.readValidatedField(
+                scanner, "Address: ", PatientValidator::validateAddress);
+        String emergencyContact = PatientValidator.readValidatedField(
+                scanner, "Emergency Contact: ", PatientValidator::validateEmergencyContact);
 
-        System.out.print("Age: ");
-        int age = Integer.parseInt(scanner.nextLine().trim());
-
-        System.out.print("Gender (Male/Female/Other): ");
-        String gender = scanner.nextLine().trim();
-
-        System.out.print("Blood Group (e.g., A+, O-): ");
-        String bloodGroup = scanner.nextLine().trim().toUpperCase();
-
-        System.out.print("Contact Number: ");
-        String contactNumber = scanner.nextLine().trim();
-
-        System.out.print("Email: ");
-        String email = scanner.nextLine().trim();
-
-        System.out.print("Address: ");
-        String address = scanner.nextLine().trim();
-
-        System.out.print("Emergency Contact: ");
-        String emergencyContact = scanner.nextLine().trim();
-
-        System.out.print("Medical History (optional): ");
-        String medicalHistory = scanner.nextLine().trim();
+        System.out.print("Medical History (optional, press Enter for None): ");
+        String medicalHistory = PatientValidator.normalizeMedicalHistory(
+                scanner.hasNextLine() ? scanner.nextLine() : "");
 
         Patient patient = new Patient(fullName, age, gender, bloodGroup,
                 contactNumber, email, address, emergencyContact, medicalHistory);
@@ -843,8 +829,7 @@ public class PatientDAO {
 
     private void handleDeletePatient(Scanner scanner) throws SQLException {
         System.out.println("\n--- Delete Patient ---");
-        System.out.print("Enter Patient ID to delete: ");
-        int patientId = Integer.parseInt(scanner.nextLine().trim());
+        int patientId = PatientValidator.readPositiveInt(scanner, "Enter Patient ID to delete: ", "Patient ID");
 
         Patient existing = getPatientById(patientId);
         if (existing == null) {
@@ -854,7 +839,7 @@ public class PatientDAO {
 
         System.out.println("Target Record: " + existing);
         System.out.print("Are you sure you want to delete this patient? (yes/no): ");
-        String confirm = scanner.nextLine().trim();
+        String confirm = scanner.hasNextLine() ? scanner.nextLine().trim() : "";
 
         if (!confirm.equalsIgnoreCase("yes") && !confirm.equalsIgnoreCase("y")) {
             System.out.println("Deletion cancelled.");
@@ -876,8 +861,7 @@ public class PatientDAO {
 
     private void handleSearchPatientById(Scanner scanner) throws SQLException {
         System.out.println("\n--- Search Patient by ID ---");
-        System.out.print("Enter Patient ID: ");
-        int patientId = Integer.parseInt(scanner.nextLine().trim());
+        int patientId = PatientValidator.readPositiveInt(scanner, "Enter Patient ID: ", "Patient ID");
         Patient patient = getPatientById(patientId);
         if (patient == null) {
             System.out.println("No patient found with ID: " + patientId);
@@ -888,8 +872,7 @@ public class PatientDAO {
 
     private void handleUpdatePatient(Scanner scanner) throws SQLException {
         System.out.println("\n--- Update Patient ---");
-        System.out.print("Enter Patient ID to update: ");
-        int patientId = Integer.parseInt(scanner.nextLine().trim());
+        int patientId = PatientValidator.readPositiveInt(scanner, "Enter Patient ID to update: ", "Patient ID");
 
         Patient existing = getPatientById(patientId);
         if (existing == null) {
@@ -901,56 +884,43 @@ public class PatientDAO {
         System.out.println(existing.toDetailedProfile());
         System.out.println("Press Enter to keep the existing value for any field.");
 
-        System.out.print("Full Name [" + existing.getFullName() + "]: ");
-        String fullName = scanner.nextLine().trim();
-        if (!fullName.isEmpty()) {
-            existing.setFullName(fullName);
-        }
+        existing.setFullName(PatientValidator.readOptionalValidatedField(
+                scanner, "Full Name [" + existing.getFullName() + "]: ",
+                existing.getFullName(), PatientValidator::validateFullName));
 
-        System.out.print("Age [" + existing.getAge() + "]: ");
-        String ageInput = scanner.nextLine().trim();
-        if (!ageInput.isEmpty()) {
-            existing.setAge(Integer.parseInt(ageInput));
-        }
+        String ageStr = PatientValidator.readOptionalValidatedField(
+                scanner, "Age [" + existing.getAge() + "]: ",
+                String.valueOf(existing.getAge()),
+                val -> String.valueOf(PatientValidator.validateAge(
+                        PatientValidator.parsePositiveInt(val, "Age"))));
+        existing.setAge(Integer.parseInt(ageStr));
 
-        System.out.print("Gender [" + existing.getGender() + "]: ");
-        String gender = scanner.nextLine().trim();
-        if (!gender.isEmpty()) {
-            existing.setGender(gender);
-        }
+        existing.setGender(PatientValidator.readOptionalValidatedField(
+                scanner, "Gender [" + existing.getGender() + "]: ",
+                existing.getGender(), PatientValidator::validateGender));
 
-        System.out.print("Blood Group [" + existing.getBloodGroup() + "]: ");
-        String bloodGroup = scanner.nextLine().trim();
-        if (!bloodGroup.isEmpty()) {
-            existing.setBloodGroup(bloodGroup.toUpperCase());
-        }
+        existing.setBloodGroup(PatientValidator.readOptionalValidatedField(
+                scanner, "Blood Group [" + existing.getBloodGroup() + "]: ",
+                existing.getBloodGroup(), PatientValidator::validateBloodGroup));
 
-        System.out.print("Contact Number [" + existing.getContactNumber() + "]: ");
-        String contact = scanner.nextLine().trim();
-        if (!contact.isEmpty()) {
-            existing.setContactNumber(contact);
-        }
+        existing.setContactNumber(PatientValidator.readOptionalValidatedField(
+                scanner, "Contact Number [" + existing.getContactNumber() + "]: ",
+                existing.getContactNumber(), PatientValidator::validateContactNumber));
 
-        System.out.print("Email [" + existing.getEmail() + "]: ");
-        String email = scanner.nextLine().trim();
-        if (!email.isEmpty()) {
-            existing.setEmail(email);
-        }
+        existing.setEmail(PatientValidator.readOptionalValidatedField(
+                scanner, "Email [" + existing.getEmail() + "]: ",
+                existing.getEmail(), PatientValidator::validateEmail));
 
-        System.out.print("Address [" + existing.getAddress() + "]: ");
-        String address = scanner.nextLine().trim();
-        if (!address.isEmpty()) {
-            existing.setAddress(address);
-        }
+        existing.setAddress(PatientValidator.readOptionalValidatedField(
+                scanner, "Address [" + existing.getAddress() + "]: ",
+                existing.getAddress(), PatientValidator::validateAddress));
 
-        System.out.print("Emergency Contact [" + existing.getEmergencyContact() + "]: ");
-        String emergency = scanner.nextLine().trim();
-        if (!emergency.isEmpty()) {
-            existing.setEmergencyContact(emergency);
-        }
+        existing.setEmergencyContact(PatientValidator.readOptionalValidatedField(
+                scanner, "Emergency Contact [" + existing.getEmergencyContact() + "]: ",
+                existing.getEmergencyContact(), PatientValidator::validateEmergencyContact));
 
         System.out.print("Medical History [" + existing.getMedicalHistory() + "]: ");
-        String history = scanner.nextLine().trim();
+        String history = scanner.hasNextLine() ? scanner.nextLine().trim() : "";
         if (!history.isEmpty()) {
             existing.setMedicalHistory(history);
         }
@@ -968,24 +938,23 @@ public class PatientDAO {
         System.out.println("2. By Age Range");
         System.out.println("3. By Gender");
         System.out.println("4. Summary Count by Blood Group");
-        System.out.print("Select filter option: ");
-        int option = Integer.parseInt(scanner.nextLine().trim());
+        int option = PatientValidator.readIntInRange(scanner, "Select filter option (1-4): ", 1, 4);
 
         switch (option) {
             case 1:
-                System.out.print("Enter Blood Group (e.g., O+): ");
-                displayPatientsTable(filterPatientsByBloodGroup(scanner.nextLine().trim()));
+                String bg = PatientValidator.readValidatedField(
+                        scanner, "Enter Blood Group (e.g., O+): ", PatientValidator::validateBloodGroup);
+                displayPatientsTable(filterPatientsByBloodGroup(bg));
                 break;
             case 2:
-                System.out.print("Minimum Age: ");
-                int minAge = Integer.parseInt(scanner.nextLine().trim());
-                System.out.print("Maximum Age: ");
-                int maxAge = Integer.parseInt(scanner.nextLine().trim());
+                int minAge = PatientValidator.readValidatedAge(scanner, "Minimum Age: ");
+                int maxAge = PatientValidator.readValidatedAge(scanner, "Maximum Age: ");
                 displayPatientsTable(filterPatientsByAgeRange(minAge, maxAge));
                 break;
             case 3:
-                System.out.print("Enter Gender (Male/Female/Other): ");
-                displayPatientsTable(filterPatientsByGender(scanner.nextLine().trim()));
+                String gender = PatientValidator.readValidatedField(
+                        scanner, "Enter Gender (Male/Female/Other): ", PatientValidator::validateGender);
+                displayPatientsTable(filterPatientsByGender(gender));
                 break;
             case 4:
                 Map<String, Long> summary = countPatientsByBloodGroup();
@@ -996,8 +965,6 @@ public class PatientDAO {
                             System.out.println("  " + group + " : " + count + " patient(s)"));
                 }
                 break;
-            default:
-                System.out.println("Invalid filter option.");
         }
     }
 
@@ -1006,8 +973,7 @@ public class PatientDAO {
         System.out.println("1. Sort by Full Name (A-Z)");
         System.out.println("2. Sort by Age (Ascending)");
         System.out.println("3. Sort by Patient ID (Default)");
-        System.out.print("Select sort option: ");
-        int option = Integer.parseInt(scanner.nextLine().trim());
+        int option = PatientValidator.readIntInRange(scanner, "Select sort option (1-3): ", 1, 3);
 
         switch (option) {
             case 1:
@@ -1019,8 +985,6 @@ public class PatientDAO {
             case 3:
                 displayPatientsTable(getAllPatients());
                 break;
-            default:
-                System.out.println("Invalid sort option.");
         }
     }
 }
