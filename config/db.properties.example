@@ -1,0 +1,5 @@
+# Copy this file to config/db.properties and set your local MySQL credentials.
+# Never commit config/db.properties to version control.
+db.url=jdbc:mysql://localhost:3306/hospital_management?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&connectTimeout=5000&socketTimeout=15000
+db.username=root
+db.password=YOUR_MYSQL_PASSWORD
