@@ -9,6 +9,8 @@ import java.sql.Date;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLIntegrityConstraintViolationException;
+import java.sql.Statement;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.time.LocalDate;
@@ -54,6 +56,44 @@ public class AppointmentDAO {
     private static final String COUNT_APPOINTMENTS_SQL =
             "SELECT COUNT(*) FROM appointments";
 
+    private static final String PATIENT_EXISTS_SQL =
+            "SELECT 1 FROM patients WHERE patient_id = ? LIMIT 1";
+
+    private static final String LOCK_DOCTOR_ROW_SQL =
+            "SELECT availability_status FROM doctors WHERE doctor_id = ? FOR UPDATE";
+
+    private static final String CHECK_SCHEDULE_WINDOW_SQL =
+            "SELECT 1 FROM doctor_availability "
+            + "WHERE doctor_id = ? AND available_date = ? AND is_available = TRUE "
+            + "  AND start_time <= ? AND end_time >= ? LIMIT 1";
+
+    private static final String CHECK_DOCTOR_CONFLICT_SQL =
+            "SELECT appointment_id, appointment_time FROM appointments "
+            + "WHERE doctor_id = ? AND appointment_date = ? "
+            + "  AND appointment_id <> ? "
+            + "  AND appointment_status IN ('SCHEDULED', 'CONFIRMED', 'RESCHEDULED') "
+            + "FOR UPDATE";
+
+    private static final String CHECK_PATIENT_DUPLICATE_SQL =
+            "SELECT 1 FROM appointments "
+            + "WHERE patient_id = ? AND doctor_id = ? AND appointment_date = ? AND appointment_time = ? "
+            + "  AND appointment_id <> ? "
+            + "  AND appointment_status IN ('SCHEDULED', 'CONFIRMED', 'RESCHEDULED') "
+            + "LIMIT 1";
+
+    private static final String INSERT_APPOINTMENT_SQL =
+            "INSERT INTO appointments (patient_id, doctor_id, appointment_date, appointment_time, "
+            + "appointment_reason, appointment_status, notes) VALUES (?, ?, ?, ?, ?, ?, ?)";
+
+    private static final String SELECT_BOOKING_DATE_SQL =
+            "SELECT booking_date FROM appointments WHERE appointment_id = ?";
+
+    private static final String SELECT_BY_PATIENT_SQL =
+            BASE_JOIN_SELECT + "WHERE a.patient_id = ? ORDER BY a.appointment_date DESC, a.appointment_time DESC";
+
+    private static final String SELECT_BY_DOCTOR_SQL =
+            BASE_JOIN_SELECT + "WHERE a.doctor_id = ? ORDER BY a.appointment_date ASC, a.appointment_time ASC";
+
     private final DoctorDAO doctorDAO;
 
     /**
@@ -78,6 +118,240 @@ public class AppointmentDAO {
 
     protected DoctorDAO getDoctorDAO() {
         return this.doctorDAO;
+    }
+
+    /**
+     * Books a new appointment for a registered patient with an available doctor
+     * inside an atomic transaction.
+     *
+     * <p>Locks the target doctor row ({@code FOR UPDATE}) to serialize simultaneous
+     * booking attempts, verifies patient/doctor existence, checks active doctor
+     * availability schedule, rejects overlapping active slots (while ignoring
+     * {@code CANCELLED} and {@code COMPLETED} records), and inserts the appointment
+     * with {@code SCHEDULED} status.</p>
+     *
+     * @param appointment appointment request details
+     * @return persisted {@link Appointment} populated with generated ID and joined names
+     * @throws SQLException if a database error occurs
+     */
+    public Appointment bookAppointment(Appointment appointment) throws SQLException {
+        if (appointment == null) {
+            throw new HospitalException("Validation Error: Appointment cannot be null.");
+        }
+        appointment.setAppointmentStatus(Appointment.STATUS_SCHEDULED);
+        AppointmentValidator.validateAppointmentForBooking(appointment);
+
+        Connection conn = null;
+        boolean originalAutoCommit = true;
+        try {
+            conn = getConnection();
+            originalAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+
+            final Connection txConn = conn;
+            AppointmentValidator.validatePatientExists(
+                    appointment.getPatientId(), id -> checkPatientExistsQuiet(txConn, id));
+
+            String doctorStatus = lockAndFetchDoctorStatus(conn, appointment.getDoctorId());
+            AppointmentValidator.validateDoctorExists(
+                    appointment.getDoctorId(), id -> doctorStatus != null);
+
+            if (!"ACTIVE".equalsIgnoreCase(doctorStatus)) {
+                throw new HospitalException(
+                        "Scheduling Error: Doctor #" + appointment.getDoctorId()
+                        + " has status '" + doctorStatus + "' and is not accepting appointments.");
+            }
+
+            validateScheduleAndConflicts(conn, appointment.getPatientId(), appointment.getDoctorId(),
+                    appointment.getAppointmentDate(), appointment.getAppointmentTime(), 0);
+
+            try (PreparedStatement ps = conn.prepareStatement(INSERT_APPOINTMENT_SQL, Statement.RETURN_GENERATED_KEYS)) {
+                ps.setInt(1, appointment.getPatientId());
+                ps.setInt(2, appointment.getDoctorId());
+                ps.setDate(3, Date.valueOf(appointment.getAppointmentDate()));
+                ps.setTime(4, Time.valueOf(appointment.getAppointmentTime()));
+                ps.setString(5, appointment.getAppointmentReason());
+                ps.setString(6, Appointment.STATUS_SCHEDULED);
+                ps.setString(7, appointment.getNotes());
+                ps.executeUpdate();
+
+                try (ResultSet keys = ps.getGeneratedKeys()) {
+                    if (keys.next()) {
+                        appointment.setAppointmentId(keys.getInt(1));
+                    } else {
+                        throw new SQLException("Booking failed; no generated appointment_id returned.");
+                    }
+                }
+            }
+
+            try (PreparedStatement datePs = conn.prepareStatement(SELECT_BOOKING_DATE_SQL)) {
+                datePs.setInt(1, appointment.getAppointmentId());
+                try (ResultSet rs = datePs.executeQuery()) {
+                    if (rs.next()) {
+                        Timestamp ts = rs.getTimestamp("booking_date");
+                        if (ts != null) {
+                            appointment.setBookingDate(ts.toLocalDateTime());
+                        }
+                    }
+                }
+            }
+
+            conn.commit();
+            Appointment persisted = getAppointmentById(appointment.getAppointmentId());
+            return persisted != null ? persisted : appointment;
+        } catch (SQLIntegrityConstraintViolationException ex) {
+            rollbackQuietly(conn);
+            throw new HospitalException(
+                    "Slot Conflict: Appointment slot is already booked or references invalid patient/doctor.");
+        } catch (SQLException | RuntimeException ex) {
+            rollbackQuietly(conn);
+            throw ex;
+        } finally {
+            restoreAndClose(conn, originalAutoCommit);
+        }
+    }
+
+    /**
+     * Convenience method to book an appointment directly from parameters.
+     *
+     * @return persisted {@link Appointment}
+     * @throws SQLException if a database error occurs
+     */
+    public Appointment bookAppointment(int patientId, int doctorId, LocalDate date,
+                                       LocalTime time, String reason, String notes) throws SQLException {
+        return bookAppointment(new Appointment(patientId, doctorId, date, time, reason, notes));
+    }
+
+    /**
+     * Retrieves all appointments for a specific patient ordered by most recent date/time.
+     *
+     * @param patientId patient identifier
+     * @return list of appointments belonging to the patient
+     * @throws SQLException if query fails
+     */
+    public List<Appointment> getAppointmentsByPatientId(int patientId) throws SQLException {
+        AppointmentValidator.validatePatientId(patientId);
+        List<Appointment> appointments = new ArrayList<>();
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement(SELECT_BY_PATIENT_SQL)) {
+            ps.setInt(1, patientId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    appointments.add(mapResultSetToAppointment(rs));
+                }
+            }
+        }
+        return appointments;
+    }
+
+    /**
+     * Retrieves all appointments assigned to a specific doctor ordered chronologically.
+     *
+     * @param doctorId doctor identifier
+     * @return list of appointments for the doctor
+     * @throws SQLException if query fails
+     */
+    public List<Appointment> getAppointmentsByDoctorId(int doctorId) throws SQLException {
+        AppointmentValidator.validateDoctorId(doctorId);
+        List<Appointment> appointments = new ArrayList<>();
+        try (Connection conn = getConnection();
+             PreparedStatement ps = conn.prepareStatement(SELECT_BY_DOCTOR_SQL)) {
+            ps.setInt(1, doctorId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    appointments.add(mapResultSetToAppointment(rs));
+                }
+            }
+        }
+        return appointments;
+    }
+
+    /**
+     * Checks whether a patient record exists in MySQL.
+     *
+     * @param patientId patient identifier
+     * @return {@code true} if present
+     * @throws SQLException if query fails
+     */
+    public boolean patientExists(int patientId) throws SQLException {
+        if (patientId <= 0) {
+            return false;
+        }
+        try (Connection conn = getConnection()) {
+            return checkPatientExistsQuiet(conn, patientId);
+        }
+    }
+
+    protected void validateScheduleAndConflicts(Connection conn, int patientId, int doctorId,
+                                                LocalDate date, LocalTime time,
+                                                int excludeAppointmentId) throws SQLException {
+        LocalTime slotEnd = time.plusMinutes(AppointmentValidator.SLOT_DURATION_MINUTES);
+        boolean withinSchedule = false;
+        if (slotEnd.isAfter(time)) {
+            try (PreparedStatement ps = conn.prepareStatement(CHECK_SCHEDULE_WINDOW_SQL)) {
+                ps.setInt(1, doctorId);
+                ps.setDate(2, Date.valueOf(date));
+                ps.setTime(3, Time.valueOf(time));
+                ps.setTime(4, Time.valueOf(slotEnd));
+                try (ResultSet rs = ps.executeQuery()) {
+                    withinSchedule = rs.next();
+                }
+            }
+        }
+        final boolean scheduleOk = withinSchedule;
+        AppointmentValidator.validateDoctorScheduleAvailable(() -> scheduleOk, doctorId, date, time);
+
+        boolean duplicatePatientSlot = false;
+        try (PreparedStatement ps = conn.prepareStatement(CHECK_PATIENT_DUPLICATE_SQL)) {
+            ps.setInt(1, patientId);
+            ps.setInt(2, doctorId);
+            ps.setDate(3, Date.valueOf(date));
+            ps.setTime(4, Time.valueOf(time));
+            ps.setInt(5, excludeAppointmentId);
+            try (ResultSet rs = ps.executeQuery()) {
+                duplicatePatientSlot = rs.next();
+            }
+        }
+        final boolean dupFound = duplicatePatientSlot;
+        AppointmentValidator.validateNoDuplicatePatientSlot(() -> dupFound, patientId, doctorId, date, time);
+
+        boolean overlappingDoctorSlot = false;
+        try (PreparedStatement ps = conn.prepareStatement(CHECK_DOCTOR_CONFLICT_SQL)) {
+            ps.setInt(1, doctorId);
+            ps.setDate(2, Date.valueOf(date));
+            ps.setInt(3, excludeAppointmentId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    LocalTime existingTime = rs.getTime("appointment_time").toLocalTime();
+                    if (AppointmentValidator.timesOverlap(time, existingTime)) {
+                        overlappingDoctorSlot = true;
+                        break;
+                    }
+                }
+            }
+        }
+        final boolean conflictFound = overlappingDoctorSlot;
+        AppointmentValidator.validateNoSchedulingConflict(() -> conflictFound, doctorId, date, time);
+    }
+
+    protected String lockAndFetchDoctorStatus(Connection conn, int doctorId) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(LOCK_DOCTOR_ROW_SQL)) {
+            ps.setInt(1, doctorId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString("availability_status") : null;
+            }
+        }
+    }
+
+    private boolean checkPatientExistsQuiet(Connection conn, int patientId) {
+        try (PreparedStatement ps = conn.prepareStatement(PATIENT_EXISTS_SQL)) {
+            ps.setInt(1, patientId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException ex) {
+            throw new HospitalException("Failed to verify patient ID: " + ex.getMessage());
+        }
     }
 
     /**
