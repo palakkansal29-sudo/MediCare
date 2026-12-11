@@ -1,0 +1,6 @@
+out/
+lib/
+config/db.properties
+db.properties
+.env
+*.class
