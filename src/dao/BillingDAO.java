@@ -6,21 +6,43 @@ import model.Bill;
 import repository.HospitalRepository;
 import validation.BillingValidator;
 
+import java.io.BufferedWriter;
+import java.io.FileWriter;
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLIntegrityConstraintViolationException;
+import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTimeoutException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.Scanner;
+import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.stream.Collectors;
 
 /**
  * Data Access Object (DAO) handling all MySQL JDBC persistence operations
@@ -88,6 +110,28 @@ public class BillingDAO implements HospitalRepository<Bill> {
 
     private static final String UPDATE_PAYMENT_STATUS_SQL =
             "UPDATE bills SET balance_amount = ?, payment_status = ? WHERE bill_id = ?";
+
+    private static final String SELECT_TOTAL_REVENUE_SQL =
+            "SELECT COALESCE(SUM(paid_amount), 0.00) FROM bills";
+
+    private static final String SELECT_TOTAL_BILLED_SQL =
+            "SELECT COALESCE(SUM(total_amount), 0.00) FROM bills";
+
+    private static final String SELECT_TOTAL_PENDING_SQL =
+            "SELECT COALESCE(SUM(balance_amount), 0.00) FROM bills "
+            + "WHERE payment_status IN ('UNPAID', 'PARTIALLY_PAID')";
+
+    private static final String SELECT_BILLS_BY_STATUS_SQL =
+            "SELECT " + BASE_SELECT_COLUMNS + " FROM bills WHERE payment_status = ? ORDER BY bill_date DESC, bill_id DESC";
+
+    private static final String SELECT_BILLS_BY_DATE_RANGE_SQL =
+            "SELECT " + BASE_SELECT_COLUMNS + " FROM bills "
+            + "WHERE bill_date >= ? AND bill_date < ? ORDER BY bill_date ASC, bill_id ASC";
+
+    private static final String SELECT_PAYMENT_METHOD_SUMMARY_SQL =
+            "SELECT COALESCE(payment_method, 'UNSPECIFIED') AS method, "
+            + "COUNT(*) AS bill_count, COALESCE(SUM(paid_amount), 0.00) AS total_paid "
+            + "FROM bills WHERE paid_amount > 0 GROUP BY payment_method ORDER BY total_paid DESC";
 
     /**
      * Generates and persists a new bill using real patient and appointment data from MySQL.
@@ -827,6 +871,664 @@ public class BillingDAO implements HospitalRepository<Bill> {
              ResultSet rs = ps.executeQuery()) {
             return rs.next() ? rs.getInt(1) : 0;
         }
+    }
+
+    // ==================== BILLING REPORTS & ANALYTICS ====================
+
+    /**
+     * Calculates total collected revenue using SQL {@code SUM(paid_amount)}.
+     * Unpaid bills are deliberately excluded from collected revenue.
+     *
+     * @return actual revenue received
+     * @throws SQLException if a database query error occurs
+     */
+    public BigDecimal getTotalRevenue() throws SQLException {
+        return querySingleMoneyAggregate(SELECT_TOTAL_REVENUE_SQL);
+    }
+
+    /**
+     * Calculates the total billed amount across all generated bills using SQL {@code SUM(total_amount)}.
+     *
+     * @return gross billed amount
+     * @throws SQLException if a database query error occurs
+     */
+    public BigDecimal getTotalBilledAmount() throws SQLException {
+        return querySingleMoneyAggregate(SELECT_TOTAL_BILLED_SQL);
+    }
+
+    /**
+     * Calculates the total paid amount received across all bills.
+     *
+     * @return total paid amount
+     * @throws SQLException if a database query error occurs
+     */
+    public BigDecimal getTotalPaidAmount() throws SQLException {
+        return querySingleMoneyAggregate(SELECT_TOTAL_REVENUE_SQL);
+    }
+
+    /**
+     * Calculates total outstanding pending balances across {@code UNPAID} and
+     * {@code PARTIALLY_PAID} bills using SQL {@code SUM(balance_amount)}.
+     *
+     * @return total pending amount
+     * @throws SQLException if a database query error occurs
+     */
+    public BigDecimal getTotalPendingAmount() throws SQLException {
+        return querySingleMoneyAggregate(SELECT_TOTAL_PENDING_SQL);
+    }
+
+    /**
+     * Retrieves all bills with status {@code UNPAID}.
+     *
+     * @return list of unpaid bills
+     * @throws SQLException if a database query error occurs
+     */
+    public List<Bill> getUnpaidBills() throws SQLException {
+        return getBillsByStatus(Bill.STATUS_UNPAID);
+    }
+
+    /**
+     * Retrieves all bills with status {@code PARTIALLY_PAID}.
+     *
+     * @return list of partially paid bills
+     * @throws SQLException if a database query error occurs
+     */
+    public List<Bill> getPartiallyPaidBills() throws SQLException {
+        return getBillsByStatus(Bill.STATUS_PARTIALLY_PAID);
+    }
+
+    /**
+     * Retrieves bills filtered by payment status.
+     *
+     * @param status payment status ({@code UNPAID}, {@code PARTIALLY_PAID}, {@code PAID})
+     * @return matching bills
+     * @throws SQLException if a database query error occurs
+     */
+    public List<Bill> getBillsByStatus(String status) throws SQLException {
+        String validStatus = BillingValidator.validatePaymentStatus(status);
+        List<Bill> bills = new ArrayList<>();
+        try (Connection conn = DBConnection.getConnection();
+             PreparedStatement ps = conn.prepareStatement(SELECT_BILLS_BY_STATUS_SQL)) {
+            ps.setString(1, validStatus);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    bills.add(mapResultSetToBill(rs));
+                }
+            }
+        }
+        return bills;
+    }
+
+    /**
+     * Retrieves bills generated between {@code startDate} and {@code endDate} inclusive.
+     *
+     * @param startDate inclusive start date
+     * @param endDate   inclusive end date
+     * @return bills within the date range
+     * @throws SQLException if a database query error occurs
+     */
+    public List<Bill> getBillsByDateRange(LocalDate startDate, LocalDate endDate) throws SQLException {
+        if (startDate == null || endDate == null) {
+            throw new HospitalException("Validation Error: Start date and end date are required.");
+        }
+        if (endDate.isBefore(startDate)) {
+            throw new HospitalException("Validation Error: End date cannot be earlier than start date.");
+        }
+        List<Bill> bills = new ArrayList<>();
+        Timestamp startTs = Timestamp.valueOf(startDate.atStartOfDay());
+        Timestamp endExclusiveTs = Timestamp.valueOf(endDate.plusDays(1).atStartOfDay());
+        try (Connection conn = DBConnection.getConnection();
+             PreparedStatement ps = conn.prepareStatement(SELECT_BILLS_BY_DATE_RANGE_SQL)) {
+            ps.setTimestamp(1, startTs);
+            ps.setTimestamp(2, endExclusiveTs);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    bills.add(mapResultSetToBill(rs));
+                }
+            }
+        }
+        return bills;
+    }
+
+    /**
+     * Summarizes collected payments grouped by payment method using SQL {@code GROUP BY}
+     * and {@code SUM(paid_amount)}.
+     *
+     * @return ordered map of payment method to total amount collected
+     * @throws SQLException if a database query error occurs
+     */
+    public Map<String, BigDecimal> getPaymentMethodSummary() throws SQLException {
+        Map<String, BigDecimal> summary = new LinkedHashMap<>();
+        try (Connection conn = DBConnection.getConnection();
+             PreparedStatement ps = conn.prepareStatement(SELECT_PAYMENT_METHOD_SUMMARY_SQL);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                String method = rs.getString("method");
+                BigDecimal totalPaid = rs.getBigDecimal("total_paid");
+                summary.put(method, totalPaid != null
+                        ? totalPaid.setScale(2, RoundingMode.HALF_UP)
+                        : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP));
+            }
+        }
+        return summary;
+    }
+
+    /**
+     * Summarizes paid bill counts grouped by payment method using SQL {@code COUNT(*)} and {@code GROUP BY}.
+     *
+     * @return ordered map of payment method to bill count
+     * @throws SQLException if a database query error occurs
+     */
+    public Map<String, Long> getPaymentMethodCounts() throws SQLException {
+        Map<String, Long> counts = new LinkedHashMap<>();
+        try (Connection conn = DBConnection.getConnection();
+             PreparedStatement ps = conn.prepareStatement(SELECT_PAYMENT_METHOD_SUMMARY_SQL);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                counts.put(rs.getString("method"), rs.getLong("bill_count"));
+            }
+        }
+        return counts;
+    }
+
+    // ==================== COLLECTIONS & STREAM API ANALYTICS ====================
+
+    /**
+     * Filters bills by status using Java Streams.
+     *
+     * @param bills  source list of bills
+     * @param status target status
+     * @return filtered list of bills
+     */
+    public List<Bill> filterBillsByStatusViaStreams(List<Bill> bills, String status) {
+        if (bills == null || status == null) {
+            return Collections.emptyList();
+        }
+        String target = BillingValidator.validatePaymentStatus(status);
+        return bills.stream()
+                .filter(b -> b != null && target.equalsIgnoreCase(b.getPaymentStatus()))
+                .sorted(Comparator.comparing(Bill::getTotalAmount).reversed()
+                        .thenComparingInt(Bill::getBillId))
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Groups bills by payment status and counts each group using {@code Collectors.groupingBy}.
+     *
+     * @param bills source list of bills
+     * @return map of status to bill count
+     */
+    public Map<String, Long> countBillsByStatusViaStreams(List<Bill> bills) {
+        if (bills == null || bills.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        return bills.stream()
+                .filter(b -> b != null && b.getPaymentStatus() != null)
+                .collect(Collectors.groupingBy(Bill::getPaymentStatus, Collectors.counting()));
+    }
+
+    /**
+     * Collects distinct payment methods used across a list of bills using Stream {@code map} and {@code distinct}.
+     *
+     * @param bills source list of bills
+     * @return distinct non-null payment methods sorted alphabetically
+     */
+    public List<String> getDistinctPaymentMethodsViaStreams(List<Bill> bills) {
+        if (bills == null || bills.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return bills.stream()
+                .map(Bill::getPaymentMethod)
+                .filter(m -> m != null && !m.trim().isEmpty())
+                .distinct()
+                .sorted()
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Sorts bills in descending order of total amount using {@link Collections#sort(List, Comparator)}.
+     *
+     * @param bills source list of bills
+     * @return sorted copy of the bills list
+     */
+    public List<Bill> sortBillsByTotalDescending(List<Bill> bills) {
+        if (bills == null || bills.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Bill> sorted = new ArrayList<>(bills);
+        Collections.sort(sorted, Comparator.comparing(Bill::getTotalAmount).reversed()
+                .thenComparingInt(Bill::getBillId));
+        return sorted;
+    }
+
+    /**
+     * Counts unique patients present in a list of bills using {@link HashSet} and {@link Iterator}.
+     *
+     * @param bills source list of bills
+     * @return number of distinct patients
+     */
+    public int countDistinctPatients(List<Bill> bills) {
+        if (bills == null || bills.isEmpty()) {
+            return 0;
+        }
+        Set<Integer> patientIds = new HashSet<>();
+        Iterator<Bill> iterator = bills.iterator();
+        while (iterator.hasNext()) {
+            Bill bill = iterator.next();
+            if (bill != null && bill.getPatientId() > 0) {
+                patientIds.add(bill.getPatientId());
+            }
+        }
+        return patientIds.size();
+    }
+
+    /**
+     * Aggregates collected revenue per payment method via Streams from a retrieved bill list.
+     *
+     * @param bills source list of bills
+     * @return map of payment method to collected sum
+     */
+    public Map<String, BigDecimal> summarizePaidByMethodViaStreams(List<Bill> bills) {
+        if (bills == null || bills.isEmpty()) {
+            return new HashMap<>();
+        }
+        return bills.stream()
+                .filter(b -> b != null && b.getPaidAmount().compareTo(BigDecimal.ZERO) > 0)
+                .collect(Collectors.groupingBy(
+                        b -> b.getPaymentMethod() != null ? b.getPaymentMethod() : "UNSPECIFIED",
+                        Collectors.reducing(BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP),
+                                Bill::getPaidAmount,
+                                BigDecimal::add)));
+    }
+
+    // ==================== FILE HANDLING (CSV / REPORT EXPORT) ====================
+
+    /**
+     * Exports billing records and financial summary totals to a CSV/text report file.
+     *
+     * @param outputPath destination file path
+     * @param bills      bills to include in the export
+     * @return absolute path of the written report file
+     * @throws IOException if writing to the file fails
+     */
+    public Path exportBillingReport(Path outputPath, List<Bill> bills) throws IOException {
+        if (outputPath == null) {
+            throw new IllegalArgumentException("Output path cannot be null.");
+        }
+        List<Bill> safeBills = bills != null ? bills : Collections.emptyList();
+        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+        BigDecimal totalBilled = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        BigDecimal totalPaid = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        BigDecimal totalPending = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+
+        try (BufferedWriter writer = new BufferedWriter(new FileWriter(outputPath.toFile()))) {
+            writer.write("BillID,PatientID,AppointmentID,ConsultationFee,AdditionalCharges,Discount,TaxAmount,TotalAmount,PaidAmount,BalanceAmount,PaymentStatus,PaymentMethod,BillDate");
+            writer.newLine();
+
+            for (Bill b : safeBills) {
+                totalBilled = totalBilled.add(b.getTotalAmount());
+                totalPaid = totalPaid.add(b.getPaidAmount());
+                totalPending = totalPending.add(b.getBalanceAmount());
+
+                String appt = b.hasAppointment() ? String.valueOf(b.getAppointmentId()) : "";
+                String method = b.getPaymentMethod() != null ? b.getPaymentMethod() : "";
+                String dateStr = b.getBillDate() != null ? b.getBillDate().format(fmt) : "";
+
+                writer.write(String.format("%d,%d,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s",
+                        b.getBillId(),
+                        b.getPatientId(),
+                        appt,
+                        b.getConsultationFee().toPlainString(),
+                        b.getAdditionalCharges().toPlainString(),
+                        b.getDiscount().toPlainString(),
+                        b.getTaxAmount().toPlainString(),
+                        b.getTotalAmount().toPlainString(),
+                        b.getPaidAmount().toPlainString(),
+                        b.getBalanceAmount().toPlainString(),
+                        b.getPaymentStatus(),
+                        method,
+                        dateStr));
+                writer.newLine();
+            }
+
+            writer.newLine();
+            writer.write("SUMMARY");
+            writer.newLine();
+            writer.write("Total Bills," + safeBills.size());
+            writer.newLine();
+            writer.write("Distinct Patients," + countDistinctPatients(safeBills));
+            writer.newLine();
+            writer.write("Total Billed Amount," + totalBilled.toPlainString());
+            writer.newLine();
+            writer.write("Total Collected Revenue," + totalPaid.toPlainString());
+            writer.newLine();
+            writer.write("Total Pending Balance," + totalPending.toPlainString());
+            writer.newLine();
+        }
+        return outputPath.toAbsolutePath();
+    }
+
+    // ==================== CONSOLE MENU INTEGRATION ====================
+
+    /**
+     * Public integration entry point for Member 4's main application menu.
+     */
+    public static void showBillingMenu() {
+        showBillingMenu(new Scanner(System.in));
+    }
+
+    /**
+     * Launches the interactive Billing Management console menu using a shared {@link Scanner}.
+     *
+     * @param scanner shared console scanner owned by Member 4's main application
+     */
+    public static void showBillingMenu(Scanner scanner) {
+        Scanner activeScanner = scanner != null ? scanner : new Scanner(System.in);
+        new BillingDAO().launchBillingMenu(activeScanner);
+    }
+
+    /**
+     * Runs the interactive console menu for Member 3's Billing Management module.
+     *
+     * @param scanner shared console scanner
+     */
+    public void launchBillingMenu(Scanner scanner) {
+        while (true) {
+            System.out.println("\n========== BILLING MANAGEMENT ==========");
+            System.out.println("1. Generate New Bill");
+            System.out.println("2. View All Bills");
+            System.out.println("3. Search Bill by ID");
+            System.out.println("4. View Bills by Patient");
+            System.out.println("5. Record Payment");
+            System.out.println("6. Update Payment Status");
+            System.out.println("7. View Unpaid Bills");
+            System.out.println("8. View Partially Paid Bills");
+            System.out.println("9. Display Total Revenue");
+            System.out.println("10. Display Total Billed Amount");
+            System.out.println("11. Display Pending Payments");
+            System.out.println("12. Generate Date-wise Billing Report");
+            System.out.println("13. Export Billing Report");
+            System.out.println("14. Return to Main Menu");
+
+            int choice;
+            try {
+                choice = BillingValidator.readIntInRange(scanner, "Enter your choice (1-14): ", 1, 14);
+            } catch (NoSuchElementException ex) {
+                System.out.println("Menu closed: " + ex.getMessage());
+                return;
+            }
+
+            if (choice == 14) {
+                System.out.println("Returning to Main Menu...");
+                return;
+            }
+
+            try {
+                switch (choice) {
+                    case 1:
+                        handleGenerateBill(scanner);
+                        break;
+                    case 2:
+                        displayBillsTable(getAllBills(), "ALL BILLS");
+                        break;
+                    case 3:
+                        handleSearchBillById(scanner);
+                        break;
+                    case 4:
+                        handleViewBillsByPatient(scanner);
+                        break;
+                    case 5:
+                        handleRecordPayment(scanner);
+                        break;
+                    case 6:
+                        handleUpdatePaymentStatus(scanner);
+                        break;
+                    case 7:
+                        displayBillsTable(getUnpaidBills(), "UNPAID BILLS");
+                        break;
+                    case 8:
+                        displayBillsTable(getPartiallyPaidBills(), "PARTIALLY PAID BILLS");
+                        break;
+                    case 9:
+                        handleDisplayTotalRevenue();
+                        break;
+                    case 10:
+                        System.out.println("Total Billed Amount (All Generated Bills): "
+                                + getTotalBilledAmount().toPlainString());
+                        break;
+                    case 11:
+                        handleDisplayPendingPayments();
+                        break;
+                    case 12:
+                        handleDateWiseReport(scanner);
+                        break;
+                    case 13:
+                        handleExportBillingReport(scanner);
+                        break;
+                    default:
+                        System.out.println("Invalid menu choice. Please select 1-14.");
+                }
+            } catch (SQLTimeoutException | SQLNonTransientConnectionException | SQLRecoverableException ex) {
+                LOGGER.log(Level.WARNING, "MySQL connection/timeout error [state=" + ex.getSQLState()
+                        + ", code=" + ex.getErrorCode() + "]", ex);
+                System.out.println("Database connection unavailable or timed out. Verify MySQL Server is running.");
+            } catch (SQLIntegrityConstraintViolationException ex) {
+                LOGGER.log(Level.WARNING, "Database constraint violation [state=" + ex.getSQLState()
+                        + ", code=" + ex.getErrorCode() + "]", ex);
+                System.out.println("Database constraint error: Referential integrity or duplicate bill rule violated.");
+            } catch (SQLException ex) {
+                LOGGER.log(Level.WARNING, "SQL execution failed [state=" + ex.getSQLState()
+                        + ", code=" + ex.getErrorCode() + "]", ex);
+                System.out.println("Database error: " + formatFriendlySqlError(ex));
+            } catch (HospitalException | IllegalArgumentException ex) {
+                System.out.println(ex.getMessage());
+            } catch (IOException ex) {
+                LOGGER.log(Level.WARNING, "File export error", ex);
+                System.out.println("Failed to export billing report: " + ex.getMessage());
+            } catch (NoSuchElementException ex) {
+                System.out.println("Input aborted.");
+                return;
+            }
+        }
+    }
+
+    private void handleGenerateBill(Scanner scanner) throws SQLException {
+        System.out.println("\n--- Generate New Bill ---");
+        int patientId = BillingValidator.readPositiveInt(scanner, "Enter Patient ID: ", "Patient ID");
+        int appointmentId = BillingValidator.readOptionalNonNegativeInt(
+                scanner, "Enter Appointment ID (0 or Enter for walk-in): ", "Appointment ID");
+
+        BigDecimal feeOverride = null;
+        if (appointmentId > 0) {
+            BigDecimal doctorFee = lookupAppointmentConsultationFee(appointmentId);
+            if (doctorFee != null) {
+                System.out.println("Doctor consultation fee from appointment: " + doctorFee.toPlainString());
+                feeOverride = BillingValidator.readOptionalBigDecimal(
+                        scanner,
+                        "Consultation Fee (press Enter to use " + doctorFee.toPlainString() + "): ",
+                        "Consultation fee",
+                        doctorFee);
+            } else {
+                feeOverride = BillingValidator.readNonNegativeBigDecimal(
+                        scanner, "Consultation Fee: ", "Consultation fee");
+            }
+        } else {
+            feeOverride = BillingValidator.readNonNegativeBigDecimal(
+                    scanner, "Consultation Fee: ", "Consultation fee");
+        }
+
+        BigDecimal additionalCharges = BillingValidator.readOptionalBigDecimal(
+                scanner, "Additional Service Charges (Enter for 0.00): ",
+                "Additional charges", BigDecimal.ZERO);
+        BigDecimal discount = BillingValidator.readOptionalBigDecimal(
+                scanner, "Discount Amount (Enter for 0.00): ",
+                "Discount", BigDecimal.ZERO);
+        BigDecimal defaultTax = getDefaultTaxPercentage();
+        BigDecimal taxPercentage = BillingValidator.readOptionalBigDecimal(
+                scanner, "Tax Percentage % (Enter for " + defaultTax.toPlainString() + "%): ",
+                "Tax percentage", defaultTax);
+
+        Bill created = generateBill(
+                patientId, appointmentId, feeOverride, additionalCharges, discount, taxPercentage);
+        System.out.println("\nBill generated and saved to MySQL successfully!");
+        System.out.println(created.toFormattedReceipt());
+    }
+
+    private void handleSearchBillById(Scanner scanner) throws SQLException {
+        int billId = BillingValidator.readPositiveInt(scanner, "Enter Bill ID to search: ", "Bill ID");
+        Bill bill = getBillById(billId);
+        if (bill == null) {
+            System.out.println("No bill found with ID #" + billId + ".");
+            return;
+        }
+        System.out.println(bill.toFormattedReceipt());
+    }
+
+    private void handleViewBillsByPatient(Scanner scanner) throws SQLException {
+        int patientId = BillingValidator.readPositiveInt(scanner, "Enter Patient ID: ", "Patient ID");
+        List<Bill> bills = getBillsByPatientId(patientId);
+        displayBillsTable(bills, "BILLING HISTORY FOR PATIENT #" + patientId);
+    }
+
+    private void handleRecordPayment(Scanner scanner) throws SQLException {
+        System.out.println("\n--- Record Payment ---");
+        int billId = BillingValidator.readPositiveInt(scanner, "Enter Bill ID: ", "Bill ID");
+        Bill existing = getBillById(billId);
+        if (existing == null) {
+            System.out.println("No bill found with ID #" + billId + ".");
+            return;
+        }
+        System.out.println("Current Payment Info -> " + formatPaymentDetails(existing));
+        if (Bill.STATUS_PAID.equalsIgnoreCase(existing.getPaymentStatus())) {
+            System.out.println("This bill is already fully PAID.");
+            return;
+        }
+
+        BigDecimal paymentAmount = BillingValidator.readPositiveBigDecimal(
+                scanner, "Enter Payment Amount (max " + existing.getBalanceAmount().toPlainString() + "): ",
+                "Payment amount");
+        String method = BillingValidator.readPaymentMethod(
+                scanner, "Enter Payment Method (CASH / CARD / UPI / BANK_TRANSFER): ");
+
+        Bill updated = recordPayment(billId, paymentAmount, method);
+        System.out.println("\nPayment recorded successfully!");
+        System.out.println(formatPaymentDetails(updated));
+    }
+
+    private void handleUpdatePaymentStatus(Scanner scanner) throws SQLException {
+        System.out.println("\n--- Update Payment Status ---");
+        int billId = BillingValidator.readPositiveInt(scanner, "Enter Bill ID: ", "Bill ID");
+        Bill existing = getBillById(billId);
+        if (existing == null) {
+            System.out.println("No bill found with ID #" + billId + ".");
+            return;
+        }
+        System.out.println("Current Payment Info -> " + formatPaymentDetails(existing));
+        String status = BillingValidator.readPaymentStatus(
+                scanner, "Enter Target Payment Status (UNPAID / PARTIALLY_PAID / PAID): ");
+        Bill updated = updatePaymentStatus(billId, status);
+        System.out.println("Payment status verified and updated: " + formatPaymentDetails(updated));
+    }
+
+    private void handleDisplayTotalRevenue() throws SQLException {
+        System.out.println("\n--- Revenue & Collection Summary ---");
+        System.out.println("Total Collected Revenue (Paid) : " + getTotalRevenue().toPlainString());
+        System.out.println("Total Billed Amount            : " + getTotalBilledAmount().toPlainString());
+        System.out.println("Total Pending Balances         : " + getTotalPendingAmount().toPlainString());
+        Map<String, BigDecimal> byMethod = getPaymentMethodSummary();
+        Map<String, Long> counts = getPaymentMethodCounts();
+        if (byMethod.isEmpty()) {
+            System.out.println("Payment Method Breakdown       : No recorded payments yet.");
+        } else {
+            System.out.println("Payment Method Breakdown:");
+            for (Map.Entry<String, BigDecimal> entry : byMethod.entrySet()) {
+                long count = counts.getOrDefault(entry.getKey(), 0L);
+                System.out.printf("  %-15s : %10s (%d bill(s))%n",
+                        entry.getKey(), entry.getValue().toPlainString(), count);
+            }
+        }
+    }
+
+    private void handleDisplayPendingPayments() throws SQLException {
+        System.out.println("\n--- Pending Payments Summary ---");
+        System.out.println("Total Outstanding Balance: " + getTotalPendingAmount().toPlainString());
+        List<Bill> pending = new ArrayList<>();
+        pending.addAll(getUnpaidBills());
+        pending.addAll(getPartiallyPaidBills());
+        displayBillsTable(sortBillsByTotalDescending(pending), "ALL PENDING BILLS (UNPAID + PARTIALLY_PAID)");
+    }
+
+    private void handleDateWiseReport(Scanner scanner) throws SQLException {
+        System.out.println("\n--- Date-wise Billing Report ---");
+        LocalDate start = BillingValidator.readDate(scanner, "Start Date (YYYY-MM-DD): ");
+        LocalDate end = BillingValidator.readDate(scanner, "End Date (YYYY-MM-DD): ");
+        List<Bill> rangeBills = getBillsByDateRange(start, end);
+        displayBillsTable(rangeBills, "BILLS FROM " + start + " TO " + end);
+        if (!rangeBills.isEmpty()) {
+            Map<String, Long> statusCounts = countBillsByStatusViaStreams(rangeBills);
+            System.out.println("Status Summary: " + statusCounts);
+            System.out.println("Distinct Patients: " + countDistinctPatients(rangeBills));
+            System.out.println("Payment Methods Used: " + getDistinctPaymentMethodsViaStreams(rangeBills));
+        }
+    }
+
+    private void handleExportBillingReport(Scanner scanner) throws SQLException, IOException {
+        System.out.println("\n--- Export Billing Report ---");
+        System.out.print("Enter output file path (press Enter for billing_report.csv): ");
+        String pathInput = scanner.hasNextLine() ? scanner.nextLine().trim() : "";
+        Path outputPath = Paths.get(pathInput.isEmpty() ? "billing_report.csv" : pathInput);
+        List<Bill> bills = getAllBills();
+        Path written = exportBillingReport(outputPath, bills);
+        System.out.println("Exported " + bills.size() + " bill(s) to: " + written);
+    }
+
+    private void displayBillsTable(List<Bill> bills, String title) {
+        System.out.println("\n--- " + title + " ---");
+        if (bills == null || bills.isEmpty()) {
+            System.out.println("No billing records found.");
+            return;
+        }
+        DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
+        System.out.printf("%-6s %-8s %-8s %-10s %-10s %-10s %-15s %-14s %-16s%n",
+                "BillID", "PatID", "ApptID", "Total", "Paid", "Balance", "Status", "Method", "BillDate");
+        System.out.println("----------------------------------------------------------------------------------------------------");
+        for (Bill b : bills) {
+            String appt = b.hasAppointment() ? String.valueOf(b.getAppointmentId()) : "-";
+            String method = b.getPaymentMethod() != null ? b.getPaymentMethod() : "-";
+            String dateStr = b.getBillDate() != null ? b.getBillDate().format(fmt) : "-";
+            System.out.printf("%-6d %-8d %-8s %-10s %-10s %-10s %-15s %-14s %-16s%n",
+                    b.getBillId(),
+                    b.getPatientId(),
+                    appt,
+                    b.getTotalAmount().toPlainString(),
+                    b.getPaidAmount().toPlainString(),
+                    b.getBalanceAmount().toPlainString(),
+                    b.getPaymentStatus(),
+                    method,
+                    dateStr);
+        }
+    }
+
+    private BigDecimal querySingleMoneyAggregate(String sql) throws SQLException {
+        try (Connection conn = DBConnection.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+                BigDecimal val = rs.getBigDecimal(1);
+                if (val != null) {
+                    return val.setScale(2, RoundingMode.HALF_UP);
+                }
+            }
+            return BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        }
+    }
+
+    private static String formatFriendlySqlError(SQLException ex) {
+        String msg = ex.getMessage();
+        return (msg == null || msg.trim().isEmpty())
+                ? "Unexpected SQL error (code " + ex.getErrorCode() + ")."
+                : msg;
     }
 
     protected Bill findBillForUpdate(Connection conn, int billId) throws SQLException {
