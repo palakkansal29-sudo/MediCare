@@ -10,6 +10,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLIntegrityConstraintViolationException;
+import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTimeoutException;
 import java.sql.Statement;
 import java.sql.Time;
 import java.sql.Timestamp;
@@ -17,9 +20,18 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Scanner;
+import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.stream.Collectors;
 
 /**
  * Data Access Object (DAO) responsible for all MySQL persistence operations
@@ -644,6 +656,448 @@ public class AppointmentDAO {
              ResultSet rs = ps.executeQuery()) {
             return rs.next() ? rs.getInt(1) : 0;
         }
+    }
+
+    // ==================== STREAM API FILTERING & SORTING ====================
+
+    /**
+     * Filters appointments on a specific date using Stream {@code filter()} and {@code sorted()}.
+     *
+     * @param date target appointment date
+     * @return matching appointments sorted by time and appointment ID
+     * @throws SQLException if query fails
+     */
+    public List<Appointment> filterAppointmentsByDate(LocalDate date) throws SQLException {
+        if (date == null) {
+            throw new HospitalException("Validation Error: Filter date is required.");
+        }
+        return filterByDate(getAllAppointments(), date);
+    }
+
+    /**
+     * Filters a given list of appointments by date using Java Streams.
+     */
+    public List<Appointment> filterByDate(List<Appointment> appointments, LocalDate date) {
+        if (appointments == null || date == null) {
+            return Collections.emptyList();
+        }
+        return appointments.stream()
+                .filter(a -> a != null && date.equals(a.getAppointmentDate()))
+                .sorted(Comparator.comparing(Appointment::getAppointmentTime,
+                        Comparator.nullsLast(Comparator.naturalOrder()))
+                        .thenComparingInt(Appointment::getAppointmentId))
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Filters appointments by doctor ID using Stream {@code filter()}.
+     */
+    public List<Appointment> filterAppointmentsByDoctor(int doctorId) throws SQLException {
+        AppointmentValidator.validateDoctorId(doctorId);
+        return filterByDoctor(getAllAppointments(), doctorId);
+    }
+
+    public List<Appointment> filterByDoctor(List<Appointment> appointments, int doctorId) {
+        if (appointments == null || doctorId <= 0) {
+            return Collections.emptyList();
+        }
+        return appointments.stream()
+                .filter(a -> a != null && a.getDoctorId() == doctorId)
+                .sorted(dateTimeComparator())
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Filters appointments by patient ID using Stream {@code filter()}.
+     */
+    public List<Appointment> filterAppointmentsByPatient(int patientId) throws SQLException {
+        AppointmentValidator.validatePatientId(patientId);
+        return filterByPatient(getAllAppointments(), patientId);
+    }
+
+    public List<Appointment> filterByPatient(List<Appointment> appointments, int patientId) {
+        if (appointments == null || patientId <= 0) {
+            return Collections.emptyList();
+        }
+        return appointments.stream()
+                .filter(a -> a != null && a.getPatientId() == patientId)
+                .sorted(dateTimeComparator())
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Filters appointments by status using Stream {@code filter()}.
+     */
+    public List<Appointment> filterAppointmentsByStatus(String status) throws SQLException {
+        String validStatus = AppointmentValidator.validateAppointmentStatus(status);
+        return filterByStatus(getAllAppointments(), validStatus);
+    }
+
+    public List<Appointment> filterByStatus(List<Appointment> appointments, String status) {
+        if (appointments == null || status == null) {
+            return Collections.emptyList();
+        }
+        String validStatus = AppointmentValidator.validateAppointmentStatus(status);
+        return appointments.stream()
+                .filter(a -> a != null && validStatus.equalsIgnoreCase(a.getAppointmentStatus()))
+                .sorted(dateTimeComparator())
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Sorts appointments chronologically by {@code appointmentDate}, then {@code appointmentTime},
+     * then {@code appointmentId} using Stream {@code sorted()}.
+     */
+    public List<Appointment> sortAppointmentsByDateAndTime(List<Appointment> appointments) {
+        if (appointments == null || appointments.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return appointments.stream()
+                .filter(a -> a != null)
+                .sorted(dateTimeComparator())
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Retrieves all appointments sorted chronologically via Streams.
+     */
+    public List<Appointment> getAppointmentsSortedByDateAndTime() throws SQLException {
+        return sortAppointmentsByDateAndTime(getAllAppointments());
+    }
+
+    /**
+     * Sorts appointments by ascending {@code appointmentId} using Stream {@code sorted()}.
+     */
+    public List<Appointment> sortAppointmentsById(List<Appointment> appointments) {
+        if (appointments == null || appointments.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return appointments.stream()
+                .filter(a -> a != null)
+                .sorted(Comparator.comparingInt(Appointment::getAppointmentId))
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Retrieves distinct appointment statuses present using Stream {@code map()} and {@code distinct()}.
+     */
+    public List<String> getDistinctStatuses(List<Appointment> appointments) {
+        if (appointments == null || appointments.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return appointments.stream()
+                .map(Appointment::getAppointmentStatus)
+                .filter(s -> s != null && !s.trim().isEmpty())
+                .distinct()
+                .sorted()
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Counts appointments matching a status using Stream {@code filter()} and {@code count()}.
+     */
+    public long countByStatus(List<Appointment> appointments, String status) {
+        if (appointments == null || status == null) {
+            return 0L;
+        }
+        String validStatus = AppointmentValidator.validateAppointmentStatus(status);
+        return appointments.stream()
+                .filter(a -> a != null && validStatus.equalsIgnoreCase(a.getAppointmentStatus()))
+                .count();
+    }
+
+    /**
+     * Returns a paginated slice of sorted appointments using Stream {@code skip()} and {@code limit()}.
+     */
+    public List<Appointment> getPaginatedAppointments(List<Appointment> appointments,
+                                                      int pageNumber, int pageSize) {
+        if (appointments == null || appointments.isEmpty() || pageNumber <= 0 || pageSize <= 0) {
+            return Collections.emptyList();
+        }
+        long offset = (long) (pageNumber - 1) * pageSize;
+        return appointments.stream()
+                .sorted(dateTimeComparator())
+                .skip(offset)
+                .limit(pageSize)
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Groups appointments by doctor ID using {@link HashMap} and counts distinct patients
+     * using {@link HashSet}.
+     */
+    public Map<Integer, List<Appointment>> groupAppointmentsByDoctor(List<Appointment> appointments) {
+        Map<Integer, List<Appointment>> grouped = new HashMap<>();
+        if (appointments == null) {
+            return grouped;
+        }
+        for (Appointment appt : appointments) {
+            if (appt != null) {
+                grouped.computeIfAbsent(appt.getDoctorId(), k -> new ArrayList<>()).add(appt);
+            }
+        }
+        return grouped;
+    }
+
+    public int countDistinctPatients(List<Appointment> appointments) {
+        if (appointments == null || appointments.isEmpty()) {
+            return 0;
+        }
+        Set<Integer> patientIds = new HashSet<>();
+        for (Appointment appt : appointments) {
+            if (appt != null && appt.getPatientId() > 0) {
+                patientIds.add(appt.getPatientId());
+            }
+        }
+        return patientIds.size();
+    }
+
+    private static Comparator<Appointment> dateTimeComparator() {
+        return Comparator.comparing(Appointment::getAppointmentDate,
+                        Comparator.nullsLast(Comparator.naturalOrder()))
+                .thenComparing(Appointment::getAppointmentTime,
+                        Comparator.nullsLast(Comparator.naturalOrder()))
+                .thenComparingInt(Appointment::getAppointmentId);
+    }
+
+    // ==================== CONSOLE MENU INTEGRATION ====================
+
+    /**
+     * Public integration entry point for Member 4's main application menu.
+     */
+    public static void showAppointmentMenu() {
+        showAppointmentMenu(new Scanner(System.in));
+    }
+
+    /**
+     * Launches the interactive Appointment Management console menu using a shared {@link Scanner}.
+     *
+     * @param scanner shared console input scanner
+     */
+    public static void showAppointmentMenu(Scanner scanner) {
+        Scanner activeScanner = scanner != null ? scanner : new Scanner(System.in);
+        new AppointmentDAO().launchAppointmentMenu(activeScanner);
+    }
+
+    /**
+     * Interactive menu runner for Member 2's Appointment Management module.
+     *
+     * @param scanner shared console scanner
+     */
+    public void launchAppointmentMenu(Scanner scanner) {
+        while (true) {
+            System.out.println("\n========== APPOINTMENT MANAGEMENT ==========");
+            System.out.println("1. Book Appointment");
+            System.out.println("2. View All Appointments");
+            System.out.println("3. Search Appointment by ID");
+            System.out.println("4. View Appointments by Patient");
+            System.out.println("5. View Appointments by Doctor");
+            System.out.println("6. Cancel Appointment");
+            System.out.println("7. Reschedule Appointment");
+            System.out.println("8. Filter Appointments");
+            System.out.println("9. Sort Appointments");
+            System.out.println("10. Return");
+
+            int choice;
+            try {
+                choice = AppointmentValidator.readIntInRange(scanner, "Enter your choice (1-10): ", 1, 10);
+            } catch (NoSuchElementException ex) {
+                System.out.println("Menu closed: " + ex.getMessage());
+                return;
+            }
+
+            if (choice == 10) {
+                System.out.println("Returning to Main Menu...");
+                return;
+            }
+
+            try {
+                switch (choice) {
+                    case 1:
+                        handleBookAppointment(scanner);
+                        break;
+                    case 2:
+                        displayAppointmentsTable(getAllAppointments(), "ALL APPOINTMENTS");
+                        break;
+                    case 3:
+                        handleSearchAppointmentById(scanner);
+                        break;
+                    case 4:
+                        handleViewByPatient(scanner);
+                        break;
+                    case 5:
+                        handleViewByDoctor(scanner);
+                        break;
+                    case 6:
+                        handleCancelAppointment(scanner);
+                        break;
+                    case 7:
+                        handleRescheduleAppointment(scanner);
+                        break;
+                    case 8:
+                        handleFilterAppointments(scanner);
+                        break;
+                    case 9:
+                        handleSortAppointments(scanner);
+                        break;
+                    default:
+                        System.out.println("Invalid choice.");
+                }
+            } catch (SQLTimeoutException | SQLNonTransientConnectionException | SQLRecoverableException ex) {
+                logSqlWarning("MySQL connection failure", ex);
+                System.out.println("Database connection unavailable. Please verify MySQL Server is running.");
+            } catch (SQLIntegrityConstraintViolationException ex) {
+                logSqlWarning("Constraint violation", ex);
+                System.out.println("Scheduling / Foreign Key conflict: " + ex.getMessage());
+            } catch (SQLException ex) {
+                logSqlWarning("SQL failure", ex);
+                System.out.println("Database operation failed: " + ex.getMessage());
+            } catch (HospitalException | IllegalArgumentException ex) {
+                System.out.println(ex.getMessage());
+            } catch (NoSuchElementException ex) {
+                System.out.println("Input aborted.");
+                return;
+            }
+        }
+    }
+
+    private void handleBookAppointment(Scanner scanner) throws SQLException {
+        System.out.println("\n--- Book Appointment ---");
+        int patientId = AppointmentValidator.readPositiveInt(scanner, "Patient ID: ", "Patient ID");
+        int doctorId = AppointmentValidator.readPositiveInt(scanner, "Doctor ID: ", "Doctor ID");
+        LocalDate date = AppointmentValidator.readDate(scanner, "Appointment Date (YYYY-MM-DD): ");
+
+        List<LocalTime> openSlots = this.doctorDAO.getAvailableTimeSlots(doctorId, date);
+        if (!openSlots.isEmpty()) {
+            System.out.println("Available 30-min slots on " + date + ": " + openSlots);
+        }
+
+        LocalTime time = AppointmentValidator.readTime(scanner, "Appointment Time (HH:MM): ");
+        String reason = AppointmentValidator.readRequiredText(scanner, "Appointment Reason: ", "Appointment reason");
+        System.out.print("Notes (optional, press Enter to skip): ");
+        String notes = scanner.hasNextLine() ? scanner.nextLine().trim() : "";
+
+        Appointment created = bookAppointment(patientId, doctorId, date, time, reason, notes);
+        System.out.println("\nAppointment booked successfully!");
+        System.out.println(created.toDetailedSummary());
+    }
+
+    private void handleSearchAppointmentById(Scanner scanner) throws SQLException {
+        int id = AppointmentValidator.readPositiveInt(scanner, "Enter Appointment ID: ", "Appointment ID");
+        Appointment appt = getAppointmentById(id);
+        if (appt == null) {
+            System.out.println("Appointment #" + id + " was not found.");
+            return;
+        }
+        System.out.println(appt.toDetailedSummary());
+    }
+
+    private void handleViewByPatient(Scanner scanner) throws SQLException {
+        int patientId = AppointmentValidator.readPositiveInt(scanner, "Enter Patient ID: ", "Patient ID");
+        displayAppointmentsTable(getAppointmentsByPatientId(patientId),
+                "APPOINTMENTS FOR PATIENT #" + patientId);
+    }
+
+    private void handleViewByDoctor(Scanner scanner) throws SQLException {
+        int doctorId = AppointmentValidator.readPositiveInt(scanner, "Enter Doctor ID: ", "Doctor ID");
+        displayAppointmentsTable(getAppointmentsByDoctorId(doctorId),
+                "APPOINTMENTS FOR DOCTOR #" + doctorId);
+    }
+
+    private void handleCancelAppointment(Scanner scanner) throws SQLException {
+        int id = AppointmentValidator.readPositiveInt(scanner, "Enter Appointment ID to cancel: ", "Appointment ID");
+        Appointment cancelled = cancelAppointment(id);
+        System.out.println("Appointment #" + id + " cancelled successfully. Record preserved.");
+        System.out.println(cancelled.toDetailedSummary());
+    }
+
+    private void handleRescheduleAppointment(Scanner scanner) throws SQLException {
+        System.out.println("\n--- Reschedule Appointment ---");
+        int id = AppointmentValidator.readPositiveInt(scanner, "Enter Appointment ID: ", "Appointment ID");
+        LocalDate newDate = AppointmentValidator.readDate(scanner, "New Appointment Date (YYYY-MM-DD): ");
+        LocalTime newTime = AppointmentValidator.readTime(scanner, "New Appointment Time (HH:MM): ");
+        Appointment updated = rescheduleAppointment(id, newDate, newTime);
+        System.out.println("Appointment #" + id + " rescheduled successfully!");
+        System.out.println(updated.toDetailedSummary());
+    }
+
+    private void handleFilterAppointments(Scanner scanner) throws SQLException {
+        System.out.println("\n--- Filter Appointments (Streams) ---");
+        System.out.println("1. Filter by Date");
+        System.out.println("2. Filter by Doctor ID");
+        System.out.println("3. Filter by Patient ID");
+        System.out.println("4. Filter by Status");
+        int opt = AppointmentValidator.readIntInRange(scanner, "Select filter option (1-4): ", 1, 4);
+
+        switch (opt) {
+            case 1:
+                LocalDate date = AppointmentValidator.readDate(scanner, "Enter Date (YYYY-MM-DD): ");
+                displayAppointmentsTable(filterAppointmentsByDate(date), "APPOINTMENTS ON " + date);
+                break;
+            case 2:
+                int docId = AppointmentValidator.readPositiveInt(scanner, "Enter Doctor ID: ", "Doctor ID");
+                displayAppointmentsTable(filterAppointmentsByDoctor(docId), "APPOINTMENTS FOR DOCTOR #" + docId);
+                break;
+            case 3:
+                int patId = AppointmentValidator.readPositiveInt(scanner, "Enter Patient ID: ", "Patient ID");
+                displayAppointmentsTable(filterAppointmentsByPatient(patId), "APPOINTMENTS FOR PATIENT #" + patId);
+                break;
+            case 4:
+                String status = AppointmentValidator.readAppointmentStatus(
+                        scanner, "Enter Status (SCHEDULED/CONFIRMED/COMPLETED/CANCELLED/RESCHEDULED): ");
+                displayAppointmentsTable(filterAppointmentsByStatus(status), "APPOINTMENTS WITH STATUS " + status);
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void handleSortAppointments(Scanner scanner) throws SQLException {
+        System.out.println("\n--- Sort Appointments (Streams) ---");
+        System.out.println("1. Sort by Date and Time");
+        System.out.println("2. Sort by Appointment ID");
+        int opt = AppointmentValidator.readIntInRange(scanner, "Select sort option (1-2): ", 1, 2);
+
+        List<Appointment> all = getAllAppointments();
+        if (opt == 1) {
+            displayAppointmentsTable(sortAppointmentsByDateAndTime(all), "APPOINTMENTS SORTED BY DATE & TIME");
+        } else {
+            displayAppointmentsTable(sortAppointmentsById(all), "APPOINTMENTS SORTED BY ID");
+        }
+    }
+
+    private void displayAppointmentsTable(List<Appointment> appointments, String title) {
+        System.out.println("\n--- " + title + " ---");
+        if (appointments == null || appointments.isEmpty()) {
+            System.out.println("No appointments found.");
+            return;
+        }
+        System.out.printf("%-5s %-22s %-22s %-12s %-8s %-22s %-13s%n",
+                "ID", "Patient", "Doctor", "Date", "Time", "Reason", "Status");
+        System.out.println("--------------------------------------------------------------------------------------------------------------");
+        for (Appointment a : appointments) {
+            String pLabel = a.getPatientName().isEmpty()
+                    ? String.valueOf(a.getPatientId())
+                    : a.getPatientId() + " - " + a.getPatientName();
+            String dLabel = a.getDoctorName().isEmpty()
+                    ? String.valueOf(a.getDoctorId())
+                    : a.getDoctorId() + " - " + a.getDoctorName();
+            System.out.printf("%-5d %-22s %-22s %-12s %-8s %-22s %-13s%n",
+                    a.getAppointmentId(),
+                    truncate(pLabel, 21),
+                    truncate(dLabel, 21),
+                    a.getAppointmentDate() != null ? a.getAppointmentDate().toString() : "N/A",
+                    a.getAppointmentTime() != null ? a.getAppointmentTime().toString() : "N/A",
+                    truncate(a.getAppointmentReason(), 21),
+                    a.getAppointmentStatus());
+        }
+    }
+
+    private static String truncate(String text, int maxLen) {
+        if (text == null) {
+            return "";
+        }
+        return text.length() <= maxLen ? text : text.substring(0, maxLen - 2) + "..";
     }
 
     protected Appointment mapResultSetToAppointment(ResultSet rs) throws SQLException {
