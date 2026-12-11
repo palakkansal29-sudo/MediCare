@@ -3,6 +3,7 @@ package dao;
 import database.DBConnection;
 import exception.HospitalException;
 import model.Bill;
+import repository.HospitalRepository;
 import validation.BillingValidator;
 
 import java.math.BigDecimal;
@@ -17,6 +18,7 @@ import java.sql.Types;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -27,7 +29,7 @@ import java.util.logging.Logger;
  * <p>Uses {@link DBConnection#getConnection()} exclusively for database connectivity
  * and {@link PreparedStatement} with parameter binding for all SQL operations.</p>
  */
-public class BillingDAO {
+public class BillingDAO implements HospitalRepository<Bill> {
 
     private static final Logger LOGGER = Logger.getLogger(BillingDAO.class.getName());
 
@@ -377,6 +379,76 @@ public class BillingDAO {
                     }
                 }
             }
+        }
+    }
+
+    // ==================== HospitalRepository<Bill> IMPLEMENTATION ====================
+
+    @Override
+    public boolean save(Bill entity) {
+        try {
+            Bill saved = generateBill(entity);
+            return saved != null && saved.getBillId() > 0;
+        } catch (SQLException ex) {
+            LOGGER.log(Level.SEVERE, "Repository save(Bill) failed", ex);
+            throw new HospitalException("Failed to save bill: " + ex.getMessage());
+        }
+    }
+
+    @Override
+    public List<Bill> findAll() {
+        try {
+            return getAllBills();
+        } catch (SQLException ex) {
+            LOGGER.log(Level.SEVERE, "Repository findAll() failed", ex);
+            throw new HospitalException("Failed to retrieve bills: " + ex.getMessage());
+        }
+    }
+
+    @Override
+    public Optional<Bill> findById(int id) {
+        if (id <= 0) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.ofNullable(getBillById(id));
+        } catch (SQLException ex) {
+            LOGGER.log(Level.SEVERE, "Repository findById(" + id + ") failed", ex);
+            throw new HospitalException("Failed to search bill #" + id + ": " + ex.getMessage());
+        }
+    }
+
+    @Override
+    public boolean update(Bill entity) {
+        try {
+            BillingValidator.validateBill(entity);
+            return updateBill(entity);
+        } catch (SQLException ex) {
+            LOGGER.log(Level.SEVERE, "Repository update(Bill) failed", ex);
+            throw new HospitalException("Failed to update bill: " + ex.getMessage());
+        }
+    }
+
+    @Override
+    public boolean delete(int id) {
+        if (id <= 0) {
+            return false;
+        }
+        try {
+            return deleteBill(id);
+        } catch (SQLException ex) {
+            LOGGER.log(Level.SEVERE, "Repository delete(" + id + ") failed", ex);
+            throw new HospitalException("Failed to delete bill #" + id + ": " + ex.getMessage());
+        }
+    }
+
+    @Override
+    public long count() {
+        try {
+            return getBillCount();
+        } catch (SQLException ex) {
+            LOGGER.log(Level.SEVERE, "Repository count() failed", ex);
+            throw new HospitalException("Failed to count bills: " + ex.getMessage());
         }
     }
 
