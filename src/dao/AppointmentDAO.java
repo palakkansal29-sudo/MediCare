@@ -94,6 +94,18 @@ public class AppointmentDAO {
     private static final String SELECT_BY_DOCTOR_SQL =
             BASE_JOIN_SELECT + "WHERE a.doctor_id = ? ORDER BY a.appointment_date ASC, a.appointment_time ASC";
 
+    private static final String LOCK_APPOINTMENT_BY_ID_SQL =
+            "SELECT appointment_id, patient_id, doctor_id, appointment_date, appointment_time, "
+            + "appointment_reason, appointment_status, notes, booking_date "
+            + "FROM appointments WHERE appointment_id = ? FOR UPDATE";
+
+    private static final String CANCEL_APPOINTMENT_SQL =
+            "UPDATE appointments SET appointment_status = ? WHERE appointment_id = ?";
+
+    private static final String RESCHEDULE_APPOINTMENT_SQL =
+            "UPDATE appointments SET appointment_date = ?, appointment_time = ?, "
+            + "appointment_status = ? WHERE appointment_id = ?";
+
     private final DoctorDAO doctorDAO;
 
     /**
@@ -279,6 +291,191 @@ public class AppointmentDAO {
         }
         try (Connection conn = getConnection()) {
             return checkPatientExistsQuiet(conn, patientId);
+        }
+    }
+
+    /**
+     * Cancels an existing appointment by updating its status to {@code CANCELLED}
+     * while preserving the appointment record in MySQL.
+     *
+     * @param appointmentId appointment identifier
+     * @return updated {@link Appointment}
+     * @throws SQLException if a database error occurs
+     */
+    public Appointment cancelAppointment(int appointmentId) throws SQLException {
+        AppointmentValidator.validateAppointmentId(appointmentId);
+
+        Connection conn = null;
+        boolean originalAutoCommit = true;
+        try {
+            conn = getConnection();
+            originalAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+
+            Appointment existing = lockAppointmentById(conn, appointmentId);
+            if (existing == null) {
+                throw new HospitalException("Appointment #" + appointmentId + " was not found.");
+            }
+            if (Appointment.STATUS_COMPLETED.equalsIgnoreCase(existing.getAppointmentStatus())) {
+                throw new HospitalException(
+                        "Cannot cancel Appointment #" + appointmentId + " because it is already COMPLETED.");
+            }
+            if (Appointment.STATUS_CANCELLED.equalsIgnoreCase(existing.getAppointmentStatus())) {
+                throw new HospitalException(
+                        "Appointment #" + appointmentId + " is already CANCELLED.");
+            }
+
+            try (PreparedStatement ps = conn.prepareStatement(CANCEL_APPOINTMENT_SQL)) {
+                ps.setString(1, Appointment.STATUS_CANCELLED);
+                ps.setInt(2, appointmentId);
+                ps.executeUpdate();
+            }
+
+            conn.commit();
+            return getAppointmentById(appointmentId);
+        } catch (SQLException | RuntimeException ex) {
+            rollbackQuietly(conn);
+            throw ex;
+        } finally {
+            restoreAndClose(conn, originalAutoCommit);
+        }
+    }
+
+    /**
+     * Reschedules an existing active appointment to a new date and time while
+     * checking doctor availability and preventing slot conflicts.
+     *
+     * @param appointmentId appointment identifier
+     * @param newDate       new appointment date
+     * @param newTime       new appointment start time
+     * @return updated {@link Appointment} with status {@code RESCHEDULED}
+     * @throws SQLException if a database error occurs
+     */
+    public Appointment rescheduleAppointment(int appointmentId,
+                                             LocalDate newDate,
+                                             LocalTime newTime) throws SQLException {
+        AppointmentValidator.validateAppointmentId(appointmentId);
+        AppointmentValidator.validateAppointmentDate(newDate);
+        AppointmentValidator.validateAppointmentTime(newDate, newTime);
+
+        Connection conn = null;
+        boolean originalAutoCommit = true;
+        try {
+            conn = getConnection();
+            originalAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+
+            Appointment existing = lockAppointmentById(conn, appointmentId);
+            if (existing == null) {
+                throw new HospitalException("Appointment #" + appointmentId + " was not found.");
+            }
+            if (Appointment.STATUS_COMPLETED.equalsIgnoreCase(existing.getAppointmentStatus())) {
+                throw new HospitalException(
+                        "Cannot reschedule Appointment #" + appointmentId + " because it is already COMPLETED.");
+            }
+            if (Appointment.STATUS_CANCELLED.equalsIgnoreCase(existing.getAppointmentStatus())) {
+                throw new HospitalException(
+                        "Cannot reschedule Appointment #" + appointmentId + " because it is CANCELLED.");
+            }
+
+            String doctorStatus = lockAndFetchDoctorStatus(conn, existing.getDoctorId());
+            if (!"ACTIVE".equalsIgnoreCase(doctorStatus)) {
+                throw new HospitalException(
+                        "Scheduling Error: Doctor #" + existing.getDoctorId()
+                        + " is currently '" + doctorStatus + "' and cannot accept rescheduled slots.");
+            }
+
+            validateScheduleAndConflicts(conn, existing.getPatientId(), existing.getDoctorId(),
+                    newDate, newTime, appointmentId);
+
+            try (PreparedStatement ps = conn.prepareStatement(RESCHEDULE_APPOINTMENT_SQL)) {
+                ps.setDate(1, Date.valueOf(newDate));
+                ps.setTime(2, Time.valueOf(newTime));
+                ps.setString(3, Appointment.STATUS_RESCHEDULED);
+                ps.setInt(4, appointmentId);
+                ps.executeUpdate();
+            }
+
+            conn.commit();
+            return getAppointmentById(appointmentId);
+        } catch (SQLIntegrityConstraintViolationException ex) {
+            rollbackQuietly(conn);
+            throw new HospitalException("Slot Conflict: The requested rescheduled slot is already occupied.");
+        } catch (SQLException | RuntimeException ex) {
+            rollbackQuietly(conn);
+            throw ex;
+        } finally {
+            restoreAndClose(conn, originalAutoCommit);
+        }
+    }
+
+    /**
+     * Transitions an active appointment to {@code COMPLETED} or {@code CONFIRMED}.
+     *
+     * @param appointmentId appointment identifier
+     * @param targetStatus  {@code CONFIRMED} or {@code COMPLETED}
+     * @return updated {@link Appointment}
+     * @throws SQLException if a database error occurs
+     */
+    public Appointment updateAppointmentStatus(int appointmentId, String targetStatus) throws SQLException {
+        AppointmentValidator.validateAppointmentId(appointmentId);
+        String validStatus = AppointmentValidator.validateAppointmentStatus(targetStatus);
+
+        Connection conn = null;
+        boolean originalAutoCommit = true;
+        try {
+            conn = getConnection();
+            originalAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+
+            Appointment existing = lockAppointmentById(conn, appointmentId);
+            if (existing == null) {
+                throw new HospitalException("Appointment #" + appointmentId + " was not found.");
+            }
+            if (Appointment.STATUS_CANCELLED.equalsIgnoreCase(existing.getAppointmentStatus())
+                    && !Appointment.STATUS_CANCELLED.equals(validStatus)) {
+                throw new HospitalException(
+                        "Cannot change status of a CANCELLED appointment (#" + appointmentId + ").");
+            }
+
+            try (PreparedStatement ps = conn.prepareStatement(CANCEL_APPOINTMENT_SQL)) {
+                ps.setString(1, validStatus);
+                ps.setInt(2, appointmentId);
+                ps.executeUpdate();
+            }
+
+            conn.commit();
+            return getAppointmentById(appointmentId);
+        } catch (SQLException | RuntimeException ex) {
+            rollbackQuietly(conn);
+            throw ex;
+        } finally {
+            restoreAndClose(conn, originalAutoCommit);
+        }
+    }
+
+    protected Appointment lockAppointmentById(Connection conn, int appointmentId) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(LOCK_APPOINTMENT_BY_ID_SQL)) {
+            ps.setInt(1, appointmentId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return null;
+                }
+                Date sqlDate = rs.getDate("appointment_date");
+                Time sqlTime = rs.getTime("appointment_time");
+                Timestamp bookingTs = rs.getTimestamp("booking_date");
+                return new Appointment(
+                        rs.getInt("appointment_id"),
+                        rs.getInt("patient_id"),
+                        rs.getInt("doctor_id"),
+                        sqlDate != null ? sqlDate.toLocalDate() : null,
+                        sqlTime != null ? sqlTime.toLocalTime() : null,
+                        rs.getString("appointment_reason"),
+                        rs.getString("appointment_status"),
+                        rs.getString("notes"),
+                        bookingTs != null ? bookingTs.toLocalDateTime() : null
+                );
+            }
         }
     }
 
