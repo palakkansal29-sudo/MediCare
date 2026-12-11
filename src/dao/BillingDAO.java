@@ -80,6 +80,13 @@ public class BillingDAO {
     private static final String BILL_EXISTS_FOR_APPOINTMENT_SQL =
             "SELECT bill_id FROM bills WHERE appointment_id = ? LIMIT 1";
 
+    private static final String UPDATE_PAYMENT_SQL =
+            "UPDATE bills SET paid_amount = ?, balance_amount = ?, payment_status = ?, "
+            + "payment_method = ? WHERE bill_id = ?";
+
+    private static final String UPDATE_PAYMENT_STATUS_SQL =
+            "UPDATE bills SET balance_amount = ?, payment_status = ? WHERE bill_id = ?";
+
     /**
      * Generates and persists a new bill using real patient and appointment data from MySQL.
      *
@@ -571,6 +578,169 @@ public class BillingDAO {
         } finally {
             restoreAndClose(conn, originalAutoCommit);
         }
+    }
+
+    /**
+     * Records a full or partial payment against an existing bill inside a MySQL transaction.
+     *
+     * <p>Uses {@code SELECT ... FOR UPDATE} row locking to prevent concurrent lost updates,
+     * accumulates {@code paid_amount} rather than overwriting previous payments, recalculates
+     * {@code balance_amount}, and transitions {@code payment_status} to {@code PARTIALLY_PAID}
+     * or {@code PAID}.</p>
+     *
+     * <p><strong>Schema Note:</strong> Because the agreed 5-table schema stores cumulative
+     * {@code paid_amount} and the latest {@code payment_method} directly on {@code bills}
+     * without a separate {@code payment_transactions} ledger table, individual installment
+     * timestamps are not stored separately; cumulative paid totals are preserved.</p>
+     *
+     * @param billId        target bill identifier
+     * @param paymentAmount positive payment amount not exceeding the remaining balance
+     * @param paymentMethod payment method ({@code CASH}, {@code CARD}, {@code UPI}, {@code BANK_TRANSFER})
+     * @return updated {@link Bill} after committing the payment
+     * @throws SQLException if a database error occurs
+     */
+    public Bill recordPayment(int billId, BigDecimal paymentAmount, String paymentMethod) throws SQLException {
+        if (billId <= 0) {
+            throw new HospitalException("Validation Error: Bill ID must be a positive integer.");
+        }
+        String validatedMethod = BillingValidator.validatePaymentMethod(paymentMethod);
+
+        Connection conn = null;
+        boolean originalAutoCommit = true;
+        try {
+            conn = DBConnection.getConnection();
+            originalAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+
+            Bill existing = findBillForUpdate(conn, billId);
+            if (existing == null) {
+                throw new HospitalException("Bill #" + billId + " was not found.");
+            }
+            if (Bill.STATUS_PAID.equalsIgnoreCase(existing.getPaymentStatus())
+                    || existing.getBalanceAmount().compareTo(BigDecimal.ZERO) <= 0) {
+                throw new HospitalException("Bill #" + billId + " is already fully PAID.");
+            }
+
+            BigDecimal validPayment = BillingValidator.validatePaymentAmount(
+                    paymentAmount, existing.getBalanceAmount());
+
+            BigDecimal newPaid = existing.getPaidAmount().add(validPayment)
+                    .setScale(2, RoundingMode.HALF_UP);
+            BigDecimal newBalance = existing.getTotalAmount().subtract(newPaid)
+                    .setScale(2, RoundingMode.HALF_UP);
+            String newStatus = Bill.deriveStatus(existing.getTotalAmount(), newPaid, newBalance);
+
+            try (PreparedStatement ps = conn.prepareStatement(UPDATE_PAYMENT_SQL)) {
+                ps.setBigDecimal(1, newPaid);
+                ps.setBigDecimal(2, newBalance);
+                ps.setString(3, newStatus);
+                ps.setString(4, validatedMethod);
+                ps.setInt(5, billId);
+
+                int updated = ps.executeUpdate();
+                if (updated == 0) {
+                    throw new SQLException("Payment update failed; Bill #" + billId + " was not modified.");
+                }
+            }
+
+            conn.commit();
+
+            existing.setPaidAmount(newPaid);
+            existing.setBalanceAmount(newBalance);
+            existing.setPaymentStatus(newStatus);
+            existing.setPaymentMethod(validatedMethod);
+            return existing;
+        } catch (SQLException | RuntimeException ex) {
+            rollbackQuietly(conn);
+            throw ex;
+        } finally {
+            restoreAndClose(conn, originalAutoCommit);
+        }
+    }
+
+    /**
+     * Synchronizes and updates the payment status of a bill based on its verified
+     * payment totals, preventing inconsistent manual overrides (such as marking an
+     * unpaid bill as {@code PAID} when an outstanding balance remains).
+     *
+     * @param billId          target bill identifier
+     * @param requestedStatus desired status ({@code UNPAID}, {@code PARTIALLY_PAID}, or {@code PAID})
+     * @return updated {@link Bill}
+     * @throws SQLException if a database error occurs
+     */
+    public Bill updatePaymentStatus(int billId, String requestedStatus) throws SQLException {
+        if (billId <= 0) {
+            throw new HospitalException("Validation Error: Bill ID must be a positive integer.");
+        }
+        String validatedTarget = BillingValidator.validatePaymentStatus(requestedStatus);
+
+        Connection conn = null;
+        boolean originalAutoCommit = true;
+        try {
+            conn = DBConnection.getConnection();
+            originalAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+
+            Bill existing = findBillForUpdate(conn, billId);
+            if (existing == null) {
+                throw new HospitalException("Bill #" + billId + " was not found.");
+            }
+
+            BigDecimal recalculatedBalance = existing.getTotalAmount()
+                    .subtract(existing.getPaidAmount())
+                    .setScale(2, RoundingMode.HALF_UP);
+            String derivedStatus = Bill.deriveStatus(
+                    existing.getTotalAmount(), existing.getPaidAmount(), recalculatedBalance);
+
+            if (!derivedStatus.equals(validatedTarget)) {
+                throw new HospitalException(
+                        "Invalid Status Transition: Bill #" + billId + " has Total="
+                        + existing.getTotalAmount() + ", Paid=" + existing.getPaidAmount()
+                        + ", Balance=" + recalculatedBalance
+                        + ". Computed status is '" + derivedStatus + "', so it cannot be marked '"
+                        + validatedTarget + "' without recording an appropriate payment.");
+            }
+
+            try (PreparedStatement ps = conn.prepareStatement(UPDATE_PAYMENT_STATUS_SQL)) {
+                ps.setBigDecimal(1, recalculatedBalance);
+                ps.setString(2, derivedStatus);
+                ps.setInt(3, billId);
+                ps.executeUpdate();
+            }
+
+            conn.commit();
+
+            existing.setBalanceAmount(recalculatedBalance);
+            existing.setPaymentStatus(derivedStatus);
+            return existing;
+        } catch (SQLException | RuntimeException ex) {
+            rollbackQuietly(conn);
+            throw ex;
+        } finally {
+            restoreAndClose(conn, originalAutoCommit);
+        }
+    }
+
+    /**
+     * Formats payment summary details for console display.
+     *
+     * @param bill bill entity to summarize
+     * @return formatted payment information string
+     */
+    public String formatPaymentDetails(Bill bill) {
+        if (bill == null) {
+            return "No bill information available.";
+        }
+        String method = bill.getPaymentMethod() != null ? bill.getPaymentMethod() : "N/A";
+        return String.format(
+                "Bill ID: %d | Patient ID: %d | Total: %s | Paid: %s | Outstanding: %s | Method: %s | Status: %s",
+                bill.getBillId(),
+                bill.getPatientId(),
+                bill.getTotalAmount().toPlainString(),
+                bill.getPaidAmount().toPlainString(),
+                bill.getBalanceAmount().toPlainString(),
+                method,
+                bill.getPaymentStatus());
     }
 
     /**
