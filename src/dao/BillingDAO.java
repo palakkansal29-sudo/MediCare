@@ -3,8 +3,10 @@ package dao;
 import database.DBConnection;
 import exception.HospitalException;
 import model.Bill;
+import validation.BillingValidator;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -66,6 +68,311 @@ public class BillingDAO {
     private static final String COUNT_BILLS_SQL =
             "SELECT COUNT(*) FROM bills";
 
+    private static final String PATIENT_EXISTS_SQL =
+            "SELECT 1 FROM patients WHERE patient_id = ? LIMIT 1";
+
+    private static final String APPOINTMENT_DETAILS_SQL =
+            "SELECT a.appointment_id, a.patient_id, a.status, d.consultation_fee "
+            + "FROM appointments a "
+            + "JOIN doctors d ON a.doctor_id = d.doctor_id "
+            + "WHERE a.appointment_id = ? LIMIT 1";
+
+    private static final String BILL_EXISTS_FOR_APPOINTMENT_SQL =
+            "SELECT bill_id FROM bills WHERE appointment_id = ? LIMIT 1";
+
+    /**
+     * Generates and persists a new bill using real patient and appointment data from MySQL.
+     *
+     * <p>When {@code appointmentId > 0} and {@code consultationFeeOverride} is {@code null},
+     * the doctor's actual {@code consultation_fee} is retrieved from the {@code appointments}
+     * and {@code doctors} tables. Tax percentage defaults to {@code 0.00%} if {@code null}
+     * (or configured via {@code BILLING_TAX_RATE} if omitted by caller), avoiding arbitrary
+     * hardcoded tax assumptions.</p>
+     *
+     * @param patientId               patient identifier
+     * @param appointmentId           linked appointment ID ({@code 0} for walk-in / unlinked bill)
+     * @param consultationFeeOverride optional explicit consultation fee; if {@code null}, fetched from appointment's doctor
+     * @param additionalCharges       additional service charges (defaults to {@code 0.00} if {@code null})
+     * @param discount                discount amount (defaults to {@code 0.00} if {@code null})
+     * @param taxPercentage           tax rate percentage (defaults to configurable {@link #getDefaultTaxPercentage()} if {@code null})
+     * @return generated {@link Bill} persisted in MySQL with its generated {@code billId}
+     * @throws SQLException if a database error occurs
+     */
+    public Bill generateBill(int patientId, int appointmentId,
+                             BigDecimal consultationFeeOverride,
+                             BigDecimal additionalCharges,
+                             BigDecimal discount,
+                             BigDecimal taxPercentage) throws SQLException {
+        BillingValidator.validatePatientId(patientId);
+        BillingValidator.validateAppointmentId(appointmentId, false);
+
+        BigDecimal safeExtra = additionalCharges != null
+                ? BillingValidator.validateAdditionalCharges(additionalCharges)
+                : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        BigDecimal safeTaxRate = taxPercentage != null
+                ? BillingValidator.validateTaxPercentage(taxPercentage)
+                : getDefaultTaxPercentage();
+
+        Connection conn = null;
+        boolean originalAutoCommit = true;
+        try {
+            conn = DBConnection.getConnection();
+            originalAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+
+            final Connection txConn = conn;
+            BillingValidator.validatePatientExists(patientId, id -> checkPatientExists(txConn, id));
+
+            BigDecimal resolvedConsultationFee;
+            if (appointmentId > 0) {
+                AppointmentBillingContext appt = fetchAppointmentContext(conn, appointmentId);
+                if (appt == null) {
+                    throw new HospitalException(
+                            "Validation Error: Appointment ID " + appointmentId + " does not exist.");
+                }
+                if (appt.patientId != patientId) {
+                    throw new HospitalException(
+                            "Validation Error: Appointment #" + appointmentId
+                            + " belongs to Patient #" + appt.patientId + ", not Patient #" + patientId + ".");
+                }
+                if ("Cancelled".equalsIgnoreCase(appt.status)) {
+                    throw new HospitalException(
+                            "Validation Error: Cannot generate a bill for cancelled Appointment #" + appointmentId + ".");
+                }
+                if (hasBillForAppointment(conn, appointmentId)) {
+                    throw new HospitalException(
+                            "Duplicate Bill Prevented: A bill already exists for Appointment #" + appointmentId + ".");
+                }
+                resolvedConsultationFee = consultationFeeOverride != null
+                        ? BillingValidator.validateConsultationFee(consultationFeeOverride)
+                        : BillingValidator.validateConsultationFee(appt.consultationFee);
+            } else {
+                if (consultationFeeOverride == null) {
+                    throw new HospitalException(
+                            "Validation Error: Consultation fee is required when no Appointment ID is linked.");
+                }
+                resolvedConsultationFee = BillingValidator.validateConsultationFee(consultationFeeOverride);
+            }
+
+            BigDecimal subtotal = resolvedConsultationFee.add(safeExtra);
+            BigDecimal safeDiscount = discount != null
+                    ? BillingValidator.validateDiscount(discount, subtotal)
+                    : BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+
+            Bill bill = new Bill(patientId, appointmentId, resolvedConsultationFee,
+                    safeExtra, safeDiscount, safeTaxRate);
+            BillingValidator.validateBill(bill);
+
+            insertBillWithConnection(conn, bill);
+            conn.commit();
+            return bill;
+        } catch (SQLException | RuntimeException ex) {
+            rollbackQuietly(conn);
+            throw ex;
+        } finally {
+            restoreAndClose(conn, originalAutoCommit);
+        }
+    }
+
+    /**
+     * Validates and generates a pre-constructed {@link Bill} entity in MySQL.
+     *
+     * @param bill bill entity to validate and persist
+     * @return persisted {@link Bill} with generated {@code billId} and {@code billDate}
+     * @throws SQLException if a database error occurs
+     */
+    public Bill generateBill(Bill bill) throws SQLException {
+        BillingValidator.validateBill(bill);
+
+        Connection conn = null;
+        boolean originalAutoCommit = true;
+        try {
+            conn = DBConnection.getConnection();
+            originalAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+
+            final Connection txConn = conn;
+            BillingValidator.validatePatientExists(bill.getPatientId(), id -> checkPatientExists(txConn, id));
+            if (bill.hasAppointment()) {
+                AppointmentBillingContext appt = fetchAppointmentContext(conn, bill.getAppointmentId());
+                if (appt == null) {
+                    throw new HospitalException(
+                            "Validation Error: Appointment ID " + bill.getAppointmentId() + " does not exist.");
+                }
+                if (appt.patientId != bill.getPatientId()) {
+                    throw new HospitalException(
+                            "Validation Error: Appointment #" + bill.getAppointmentId()
+                            + " does not belong to Patient #" + bill.getPatientId() + ".");
+                }
+                if ("Cancelled".equalsIgnoreCase(appt.status)) {
+                    throw new HospitalException(
+                            "Validation Error: Cannot generate a bill for cancelled Appointment #"
+                            + bill.getAppointmentId() + ".");
+                }
+                if (hasBillForAppointment(conn, bill.getAppointmentId())) {
+                    throw new HospitalException(
+                            "Duplicate Bill Prevented: A bill already exists for Appointment #"
+                            + bill.getAppointmentId() + ".");
+                }
+            }
+
+            insertBillWithConnection(conn, bill);
+            conn.commit();
+            return bill;
+        } catch (SQLException | RuntimeException ex) {
+            rollbackQuietly(conn);
+            throw ex;
+        } finally {
+            restoreAndClose(conn, originalAutoCommit);
+        }
+    }
+
+    /**
+     * Resolves the configurable default tax rate from {@code BILLING_TAX_RATE}
+     * environment variable, defaulting to {@code 0.00} when not configured.
+     *
+     * @return default tax percentage
+     */
+    public static BigDecimal getDefaultTaxPercentage() {
+        String configured = System.getenv("BILLING_TAX_RATE");
+        if (configured == null || configured.trim().isEmpty()) {
+            return BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        }
+        try {
+            return BillingValidator.validateTaxPercentage(new BigDecimal(configured.trim()));
+        } catch (RuntimeException ex) {
+            LOGGER.log(Level.WARNING, "Ignoring invalid BILLING_TAX_RATE environment value: " + configured, ex);
+            return BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        }
+    }
+
+    /**
+     * Checks whether a patient record exists in MySQL.
+     *
+     * @param patientId patient identifier
+     * @return {@code true} if present
+     * @throws SQLException if query fails
+     */
+    public boolean patientExists(int patientId) throws SQLException {
+        if (patientId <= 0) {
+            return false;
+        }
+        try (Connection conn = DBConnection.getConnection()) {
+            return checkPatientExists(conn, patientId);
+        }
+    }
+
+    /**
+     * Checks whether an appointment record exists in MySQL.
+     *
+     * @param appointmentId appointment identifier
+     * @return {@code true} if present
+     * @throws SQLException if query fails
+     */
+    public boolean appointmentExists(int appointmentId) throws SQLException {
+        if (appointmentId <= 0) {
+            return false;
+        }
+        try (Connection conn = DBConnection.getConnection()) {
+            return fetchAppointmentContext(conn, appointmentId) != null;
+        }
+    }
+
+    /**
+     * Looks up the doctor's consultation fee associated with an appointment.
+     *
+     * @param appointmentId appointment identifier
+     * @return consultation fee or {@code null} if appointment does not exist
+     * @throws SQLException if query fails
+     */
+    public BigDecimal lookupAppointmentConsultationFee(int appointmentId) throws SQLException {
+        if (appointmentId <= 0) {
+            return null;
+        }
+        try (Connection conn = DBConnection.getConnection()) {
+            AppointmentBillingContext appt = fetchAppointmentContext(conn, appointmentId);
+            return appt != null ? appt.consultationFee : null;
+        }
+    }
+
+    private static final class AppointmentBillingContext {
+        private final int patientId;
+        private final String status;
+        private final BigDecimal consultationFee;
+
+        private AppointmentBillingContext(int patientId, String status, BigDecimal consultationFee) {
+            this.patientId = patientId;
+            this.status = status;
+            this.consultationFee = consultationFee;
+        }
+    }
+
+    private boolean checkPatientExists(Connection conn, int patientId) {
+        try (PreparedStatement ps = conn.prepareStatement(PATIENT_EXISTS_SQL)) {
+            ps.setInt(1, patientId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException ex) {
+            throw new HospitalException("Failed to verify patient existence: " + ex.getMessage());
+        }
+    }
+
+    private AppointmentBillingContext fetchAppointmentContext(Connection conn, int appointmentId)
+            throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(APPOINTMENT_DETAILS_SQL)) {
+            ps.setInt(1, appointmentId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return null;
+                }
+                return new AppointmentBillingContext(
+                        rs.getInt("patient_id"),
+                        rs.getString("status"),
+                        rs.getBigDecimal("consultation_fee")
+                );
+            }
+        }
+    }
+
+    private boolean hasBillForAppointment(Connection conn, int appointmentId) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(BILL_EXISTS_FOR_APPOINTMENT_SQL)) {
+            ps.setInt(1, appointmentId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    private void insertBillWithConnection(Connection conn, Bill bill) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(INSERT_BILL_SQL, Statement.RETURN_GENERATED_KEYS)) {
+            bindBillParameters(ps, bill);
+            int affected = ps.executeUpdate();
+            if (affected == 0) {
+                throw new SQLException("Creating bill failed; no rows were inserted.");
+            }
+            try (ResultSet keys = ps.getGeneratedKeys()) {
+                if (keys.next()) {
+                    bill.setBillId(keys.getInt(1));
+                } else {
+                    throw new SQLException("Creating bill failed; no generated bill_id returned.");
+                }
+            }
+        }
+
+        try (PreparedStatement datePs = conn.prepareStatement(SELECT_BILL_DATE_SQL)) {
+            datePs.setInt(1, bill.getBillId());
+            try (ResultSet rs = datePs.executeQuery()) {
+                if (rs.next()) {
+                    Timestamp ts = rs.getTimestamp("bill_date");
+                    if (ts != null) {
+                        bill.setBillDate(ts.toLocalDateTime());
+                    }
+                }
+            }
+        }
+    }
+
     /**
      * Inserts a new {@link Bill} record into the MySQL {@code bills} table.
      *
@@ -85,33 +392,7 @@ public class BillingDAO {
             originalAutoCommit = conn.getAutoCommit();
             conn.setAutoCommit(false);
 
-            try (PreparedStatement ps = conn.prepareStatement(INSERT_BILL_SQL, Statement.RETURN_GENERATED_KEYS)) {
-                bindBillParameters(ps, bill);
-                int affected = ps.executeUpdate();
-                if (affected == 0) {
-                    throw new SQLException("Creating bill failed; no rows were inserted.");
-                }
-
-                try (ResultSet keys = ps.getGeneratedKeys()) {
-                    if (keys.next()) {
-                        bill.setBillId(keys.getInt(1));
-                    } else {
-                        throw new SQLException("Creating bill failed; no generated bill_id returned.");
-                    }
-                }
-            }
-
-            try (PreparedStatement datePs = conn.prepareStatement(SELECT_BILL_DATE_SQL)) {
-                datePs.setInt(1, bill.getBillId());
-                try (ResultSet rs = datePs.executeQuery()) {
-                    if (rs.next()) {
-                        Timestamp ts = rs.getTimestamp("bill_date");
-                        if (ts != null) {
-                            bill.setBillDate(ts.toLocalDateTime());
-                        }
-                    }
-                }
-            }
+            insertBillWithConnection(conn, bill);
 
             conn.commit();
             return bill;
