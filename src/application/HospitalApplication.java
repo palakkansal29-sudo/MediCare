@@ -13,9 +13,16 @@ import queue.AppointmentQueue;
 import utility.CSVManager;
 import utility.ReportGenerator;
 
+import java.io.IOException;
 import java.sql.SQLException;
+import java.sql.SQLIntegrityConstraintViolationException;
+import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTimeoutException;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.Scanner;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -39,6 +46,7 @@ public class HospitalApplication {
     private final CSVManager csvManager;
     private final ReportGenerator reportGenerator;
     private final Scanner scanner;
+    private final AtomicBoolean shutdownDone = new AtomicBoolean(false);
     private volatile boolean databaseReady;
 
     /**
@@ -146,6 +154,13 @@ public class HospitalApplication {
             }
 
             try {
+                if (choice >= 1 && choice <= 6 && !this.databaseReady) {
+                    System.out.println("Database is not yet connected. Retrying initialization...");
+                    if (!initializeSystem()) {
+                        System.out.println("Database still unavailable. Returning to main menu.");
+                        continue;
+                    }
+                }
                 switch (choice) {
                     case 1:
                         openPatientManagement();
@@ -174,11 +189,8 @@ public class HospitalApplication {
                     default:
                         System.out.println("Invalid choice. Please enter a number between 1 and 8.");
                 }
-            } catch (HospitalException | IllegalArgumentException ex) {
-                System.out.println("Operation Error: " + ex.getMessage());
             } catch (Exception ex) {
-                LOGGER.log(Level.WARNING, "Unhandled module exception", ex);
-                System.out.println("Module error: " + ex.getMessage());
+                handleApplicationException(choice, ex);
             }
         }
     }
@@ -373,15 +385,52 @@ public class HospitalApplication {
     }
 
     /**
-     * Performs clean interactive application shutdown.
+     * Performs idempotent interactive application shutdown, stopping background
+     * threads cleanly before exiting.
      */
     public void shutdown() {
-        shutdownResources();
-        System.out.println("MediCare Hospital Management System shut down cleanly. Goodbye!");
+        if (this.shutdownDone.compareAndSet(false, true)) {
+            shutdownResources();
+            System.out.println("MediCare Hospital Management System shut down cleanly. Goodbye!");
+        }
     }
 
     private void shutdownResources() {
         this.appointmentProcessor.awaitShutdown(3000L);
+    }
+
+    /**
+     * Centralized application-level exception handler translating database, file I/O,
+     * validation, and unexpected runtime errors into understandable console feedback
+     * while preserving technical details in application logs.
+     */
+    protected void handleApplicationException(int menuChoice, Exception ex) {
+        Throwable root = ex;
+        while (root.getCause() != null && !(root instanceof SQLException) && !(root instanceof IOException)) {
+            root = root.getCause();
+        }
+        if (root instanceof SQLTimeoutException
+                || root instanceof SQLNonTransientConnectionException
+                || root instanceof SQLRecoverableException) {
+            LOGGER.log(Level.WARNING, "Database connectivity error in menu option " + menuChoice, ex);
+            System.out.println("Database connectivity error: MySQL server unreachable or timed out.");
+        } else if (root instanceof SQLIntegrityConstraintViolationException) {
+            LOGGER.log(Level.WARNING, "Database constraint violation in menu option " + menuChoice, ex);
+            System.out.println("Data integrity error: Operation violates database uniqueness or foreign key rules.");
+        } else if (root instanceof SQLException) {
+            LOGGER.log(Level.WARNING, "SQL failure in menu option " + menuChoice, ex);
+            System.out.println("Database error: " + root.getMessage());
+        } else if (root instanceof IOException) {
+            LOGGER.log(Level.WARNING, "File I/O error in menu option " + menuChoice, ex);
+            System.out.println("File handling error: " + root.getMessage());
+        } else if (ex instanceof HospitalException || ex instanceof IllegalArgumentException) {
+            System.out.println("Operation Error: " + ex.getMessage());
+        } else if (ex instanceof NoSuchElementException) {
+            System.out.println("Console input interrupted. Returning to main menu.");
+        } else {
+            LOGGER.log(Level.SEVERE, "Unexpected error in menu option " + menuChoice, ex);
+            System.out.println("Unexpected module error: " + ex.getMessage());
+        }
     }
 
     private void displayBanner() {
