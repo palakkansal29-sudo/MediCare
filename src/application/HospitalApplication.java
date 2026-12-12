@@ -11,6 +11,7 @@ import model.Appointment;
 import queue.AppointmentProcessor;
 import queue.AppointmentQueue;
 import utility.CSVManager;
+import utility.ReportGenerator;
 
 import java.sql.SQLException;
 import java.util.List;
@@ -36,6 +37,7 @@ public class HospitalApplication {
     private final AppointmentQueue appointmentQueue;
     private final AppointmentProcessor appointmentProcessor;
     private final CSVManager csvManager;
+    private final ReportGenerator reportGenerator;
     private final Scanner scanner;
     private volatile boolean databaseReady;
 
@@ -54,6 +56,8 @@ public class HospitalApplication {
         this.appointmentProcessor = new AppointmentProcessor(
                 this.appointmentQueue, this.appointmentDAO, this.patientDAO, this.doctorDAO);
         this.csvManager = new CSVManager(
+                this.patientDAO, this.doctorDAO, this.appointmentDAO, this.billingDAO);
+        this.reportGenerator = new ReportGenerator(
                 this.patientDAO, this.doctorDAO, this.appointmentDAO, this.billingDAO);
         this.databaseReady = false;
     }
@@ -216,7 +220,7 @@ public class HospitalApplication {
     }
 
     protected void openHospitalReports() {
-        System.out.println("Hospital Reports subsystem will be available once ReportGenerator is attached.");
+        this.reportGenerator.showReportsMenu(this.scanner);
     }
 
     protected void openImportExportMenu() {
@@ -362,6 +366,10 @@ public class HospitalApplication {
 
     public CSVManager getCsvManager() {
         return this.csvManager;
+    }
+
+    public ReportGenerator getReportGenerator() {
+        return this.reportGenerator;
     }
 
     /**
