@@ -7,8 +7,12 @@ import dao.PatientDAO;
 import database.DBConnection;
 import database.DatabaseInitializer;
 import exception.HospitalException;
+import model.Appointment;
+import queue.AppointmentProcessor;
+import queue.AppointmentQueue;
 
 import java.sql.SQLException;
+import java.util.List;
 import java.util.Scanner;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -28,6 +32,8 @@ public class HospitalApplication {
     private final DoctorDAO doctorDAO;
     private final AppointmentDAO appointmentDAO;
     private final BillingDAO billingDAO;
+    private final AppointmentQueue appointmentQueue;
+    private final AppointmentProcessor appointmentProcessor;
     private final Scanner scanner;
     private volatile boolean databaseReady;
 
@@ -42,6 +48,9 @@ public class HospitalApplication {
         this.doctorDAO = new DoctorDAO();
         this.appointmentDAO = new AppointmentDAO(this.doctorDAO);
         this.billingDAO = new BillingDAO();
+        this.appointmentQueue = new AppointmentQueue();
+        this.appointmentProcessor = new AppointmentProcessor(
+                this.appointmentQueue, this.appointmentDAO, this.patientDAO, this.doctorDAO);
         this.databaseReady = false;
     }
 
@@ -89,7 +98,29 @@ public class HospitalApplication {
             System.out.println("Warning: Database initialization failed (" + ex.getMessage() + ").");
             System.out.println("Verify MySQL Server is running and DB credentials are configured before using DB modules.");
         }
+        startBackgroundWorkers();
         return this.databaseReady;
+    }
+
+    /**
+     * Starts the background {@link AppointmentProcessor} thread if not already active.
+     */
+    public void startBackgroundWorkers() {
+        this.appointmentProcessor.start();
+        seedExistingAppointmentIds();
+    }
+
+    private void seedExistingAppointmentIds() {
+        if (!this.databaseReady) {
+            return;
+        }
+        try {
+            for (Appointment existing : this.appointmentDAO.getAllAppointments()) {
+                this.appointmentProcessor.recordEnqueuedId(existing.getAppointmentId());
+            }
+        } catch (SQLException ex) {
+            LOGGER.log(Level.FINE, "Could not seed existing appointment IDs", ex);
+        }
     }
 
     /**
@@ -154,6 +185,26 @@ public class HospitalApplication {
 
     protected void openAppointmentManagement() {
         AppointmentDAO.showAppointmentMenu(this.scanner);
+        enqueueNewlyBookedAppointments();
+    }
+
+    private void enqueueNewlyBookedAppointments() {
+        try {
+            List<Appointment> all = this.appointmentDAO.getAllAppointments();
+            int queued = 0;
+            for (Appointment appt : all) {
+                if (appt.isActiveSlot() && !this.appointmentProcessor.hasSeenAppointmentId(appt.getAppointmentId())) {
+                    this.appointmentProcessor.recordEnqueuedId(appt.getAppointmentId());
+                    this.appointmentQueue.addAppointment(appt);
+                    queued++;
+                }
+            }
+            if (queued > 0) {
+                System.out.println("[Queue] Submitted " + queued + " newly booked appointment(s) for background processing.");
+            }
+        } catch (SQLException ex) {
+            LOGGER.log(Level.WARNING, "Failed to sync newly booked appointments to queue", ex);
+        }
     }
 
     protected void openBillingManagement() {
@@ -169,7 +220,76 @@ public class HospitalApplication {
     }
 
     protected void openProcessingStatusMenu() {
-        System.out.println("Appointment Processing Queue subsystem will be available once AppointmentQueue is attached.");
+        while (true) {
+            System.out.println("\n========== APPOINTMENT PROCESSING STATUS ==========");
+            System.out.println("Processor Thread Active : " + this.appointmentProcessor.isAlive());
+            System.out.println("Pending in Queue        : " + this.appointmentQueue.getQueueSize());
+
+            Appointment active = this.appointmentProcessor.getCurrentlyProcessing();
+            System.out.println("Currently Processing    : " + (active != null
+                    ? "Appointment #" + active.getAppointmentId() + " (Patient #" + active.getPatientId() + ")"
+                    : "None (Idle / Waiting)"));
+
+            List<Appointment> pending = this.appointmentQueue.getPendingAppointments();
+            if (!pending.isEmpty()) {
+                System.out.println("\n--- Pending Queue ---");
+                for (Appointment a : pending) {
+                    System.out.println("  " + a);
+                }
+            }
+
+            List<String> processed = this.appointmentProcessor.getProcessedRecords();
+            System.out.println("\nSuccessfully Processed (" + processed.size() + "):");
+            if (processed.isEmpty()) {
+                System.out.println("  None yet.");
+            } else {
+                for (String item : processed) {
+                    System.out.println("  [OK] " + item);
+                }
+            }
+
+            List<String> failed = this.appointmentProcessor.getFailedRecords();
+            System.out.println("\nFailed Processing Operations (" + failed.size() + "):");
+            if (failed.isEmpty()) {
+                System.out.println("  None.");
+            } else {
+                for (String err : failed) {
+                    System.out.println("  [ERR] " + err);
+                }
+            }
+
+            System.out.println("\n1. Enqueue Appointment by ID for Processing");
+            System.out.println("2. Refresh Status");
+            System.out.println("3. Return to Main Menu");
+            System.out.print("Enter choice: ");
+            Integer sub = readMenuChoice(1, 3);
+            if (sub == null || sub == 3) {
+                return;
+            }
+            if (sub == 1) {
+                System.out.print("Enter Appointment ID to enqueue: ");
+                Integer id = readMenuChoice(1, Integer.MAX_VALUE);
+                if (id == null) {
+                    return;
+                }
+                try {
+                    Appointment appt = this.appointmentDAO.getAppointmentById(id);
+                    if (appt == null) {
+                        System.out.println("Appointment #" + id + " does not exist.");
+                    } else {
+                        this.appointmentQueue.addAppointment(appt);
+                        System.out.println("Appointment #" + id + " added to FIFO queue and processor notified.");
+                        try {
+                            Thread.sleep(150);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                } catch (SQLException ex) {
+                    System.out.println("Database error while loading appointment #" + id + ": " + ex.getMessage());
+                }
+            }
+        }
     }
 
     private void displayMainMenu() {
@@ -228,6 +348,14 @@ public class HospitalApplication {
         return this.billingDAO;
     }
 
+    public AppointmentQueue getAppointmentQueue() {
+        return this.appointmentQueue;
+    }
+
+    public AppointmentProcessor getAppointmentProcessor() {
+        return this.appointmentProcessor;
+    }
+
     /**
      * Performs clean interactive application shutdown.
      */
@@ -237,7 +365,7 @@ public class HospitalApplication {
     }
 
     private void shutdownResources() {
-        // Background worker and resource cleanup hooks are invoked here on exit.
+        this.appointmentProcessor.awaitShutdown(3000L);
     }
 
     private void displayBanner() {
