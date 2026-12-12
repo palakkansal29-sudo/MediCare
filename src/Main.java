@@ -10,8 +10,7 @@ public class Main {
 
     static PatientService patientService = new PatientService();
     static DoctorService doctorService = new DoctorService();
-    static AppointmentService appointmentService =
-            new AppointmentService();
+    static AppointmentService appointmentService = new AppointmentService();
     static BillingService billingService = new BillingService();
 
     public static void main(String[] args) {
@@ -33,43 +32,57 @@ public class Main {
             System.out.print("Enter choice: ");
             choice = sc.nextInt();
 
-            switch (choice) {
-                case 1:
-                    patientMenu();
-                    break;
-                case 2:
-                    doctorMenu();
-                    break;
-                case 3:
-                    appointmentMenu();
-                    break;
-                case 4:
-                    billingMenu();
-                    break;
-                case 5:
-                    HospitalStatistics.displayStatistics(
-                            patientService, doctorService,
-                            appointmentService);
-                    break;
-                case 6:
-                    new PatientFileService(
-                            patientService).exportPatients();
-                    break;
-                case 7:
-                    HospitalBackup.createBackup();
-                    break;
-                case 8:
-                    NotificationDemo.startDemo();
-                    break;
-                case 9:
-                    System.out.println("Thank you for using HMS!");
-                    break;
-                default:
-                    System.out.println("Invalid choice!");
+            try {
+                switch (choice) {
+
+                    case 1:
+                        patientMenu();
+                        break;
+
+                    case 2:
+                        doctorMenu();
+                        break;
+
+                    case 3:
+                        appointmentMenu();
+                        break;
+
+                    case 4:
+                        billingMenu();
+                        break;
+
+                    case 5:
+                        new HospitalStatistics().displayStatistics();
+                        break;
+
+                    case 6:
+                        new FileService().savePatients();
+                        break;
+
+                    case 7:
+                        new FileService().createBackup();
+                        break;
+
+                    case 8:
+                        NotificationDemo.runDemo();
+                        break;
+
+                    case 9:
+                        System.out.println("Thank you for using HMS!");
+                        break;
+
+                    default:
+                        System.out.println("Invalid choice!");
+                }
+
+            } catch (Exception e) {
+                System.out.println("Error: " + e.getMessage());
             }
 
         } while (choice != 9);
     }
+
+    // ================= PATIENT MENU =================
 
     static void patientMenu() {
 
@@ -111,24 +124,20 @@ public class Main {
                 Patient p = new Patient(
                         id, name, age, gender, phone, disease);
 
-                System.out.println(
-                        patientService.addPatient(p)
-                        ? "Patient Added!"
-                        : "Failed!");
+                patientService.addPatient(p);
                 break;
             }
 
             case 2:
-                patientService.viewPatients();
+                patientService.getAllPatients().forEach(System.out::println);
                 break;
 
             case 3: {
                 System.out.print("Patient ID: ");
                 Patient p = patientService.searchPatient(sc.nextInt());
 
-                System.out.println(p == null
-                        ? "Patient not found!"
-                        : p);
+                System.out.println(
+                        p == null ? "Patient not found!" : p);
                 break;
             }
 
@@ -156,19 +165,13 @@ public class Main {
                 Patient p = new Patient(
                         id, name, age, gender, phone, disease);
 
-                System.out.println(
-                        patientService.updatePatient(p)
-                        ? "Updated!"
-                        : "Update failed!");
+                patientService.updatePatient(p);
                 break;
             }
 
             case 5:
                 System.out.print("Patient ID: ");
-                System.out.println(
-                        patientService.deletePatient(sc.nextInt())
-                        ? "Deleted!"
-                        : "Failed!");
+                patientService.deletePatient(sc.nextInt());
                 break;
 
             case 6: {
@@ -189,6 +192,8 @@ public class Main {
                 System.out.println("Invalid choice!");
         }
     }
+
+    // ================= DOCTOR MENU =================
 
     static void doctorMenu() {
 
@@ -223,24 +228,20 @@ public class Main {
 
                 Doctor d = new Doctor(id, name, spec, phone, fee);
 
-                System.out.println(
-                        doctorService.addDoctor(d)
-                        ? "Doctor Added!"
-                        : "Failed!");
+                doctorService.addDoctor(d);
                 break;
             }
 
             case 2:
-                doctorService.viewAllDoctors();
+                doctorService.getAllDoctors().forEach(System.out::println);
                 break;
 
             case 3: {
                 System.out.print("Doctor ID: ");
                 Doctor d = doctorService.searchDoctor(sc.nextInt());
 
-                System.out.println(d == null
-                        ? "Doctor not found!"
-                        : d);
+                System.out.println(
+                        d == null ? "Doctor not found!" : d);
                 break;
             }
 
@@ -263,25 +264,21 @@ public class Main {
 
                 Doctor d = new Doctor(id, name, spec, phone, fee);
 
-                System.out.println(
-                        doctorService.updateDoctor(d)
-                        ? "Updated!"
-                        : "Failed!");
+                doctorService.updateDoctor(d);
                 break;
             }
 
             case 5:
                 System.out.print("Doctor ID: ");
-                System.out.println(
-                        doctorService.deleteDoctor(sc.nextInt())
-                        ? "Deleted!"
-                        : "Failed!");
+                doctorService.deleteDoctor(sc.nextInt());
                 break;
 
             default:
                 System.out.println("Invalid choice!");
         }
     }
+
+    // ================= APPOINTMENT MENU =================
 
     static void appointmentMenu() {
 
@@ -314,39 +311,35 @@ public class Main {
                 String time = sc.nextLine();
 
                 Appointment a = new Appointment(
-                        aid, pid, did, date, time);
+                        aid, pid, did, date, time, "Booked");
 
-                System.out.println(
-                        appointmentService.bookAppointment(a)
-                        ? "Appointment Booked!"
-                        : "Booking Failed!");
+                appointmentService.bookAppointment(a);
                 break;
             }
 
             case 2:
-                appointmentService.viewAllAppointments();
+                appointmentService.getAllAppointments()
+                        .forEach(System.out::println);
                 break;
 
-            case 3: {
+            case 3:
                 System.out.print("Patient ID: ");
                 appointmentService.searchByPatientId(sc.nextInt())
                         .forEach(System.out::println);
                 break;
-            }
 
+                
             case 4:
                 System.out.print("Appointment ID: ");
-                System.out.println(
-                        appointmentService.cancelAppointment(
-                                sc.nextInt())
-                        ? "Cancelled!"
-                        : "Failed!");
+                appointmentService.cancelAppointment(sc.nextInt());
                 break;
 
             default:
                 System.out.println("Invalid choice!");
         }
     }
+
+    // ================= BILLING MENU =================
 
     static void billingMenu() {
 
@@ -378,8 +371,8 @@ public class Main {
 
                 System.out.println(
                         billingService.generateBill(b)
-                        ? "Bill Generated!"
-                        : "Failed!");
+                                ? "Bill Generated!"
+                                : "Failed!");
                 break;
             }
 
@@ -391,9 +384,8 @@ public class Main {
                 System.out.print("Bill ID: ");
                 Billing b = billingService.searchBill(sc.nextInt());
 
-                System.out.println(b == null
-                        ? "Bill not found!"
-                        : b);
+                System.out.println(
+                        b == null ? "Bill not found!" : b);
                 break;
             }
 
@@ -401,16 +393,16 @@ public class Main {
                 System.out.print("Bill ID: ");
                 System.out.println(
                         billingService.payBill(sc.nextInt())
-                        ? "Payment Successful!"
-                        : "Payment Failed!");
+                                ? "Payment Successful!"
+                                : "Payment Failed!");
                 break;
 
             case 5:
                 System.out.print("Bill ID: ");
                 System.out.println(
                         billingService.deleteBill(sc.nextInt())
-                        ? "Deleted!"
-                        : "Failed!");
+                                ? "Deleted!"
+                                : "Failed!");
                 break;
 
             default:
