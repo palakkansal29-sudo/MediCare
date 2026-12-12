@@ -152,14 +152,17 @@ public class PatientDAO {
 
         Properties props = loadFallbackProperties();
         String url = firstNonBlank(
-                System.getenv("HMS_DB_URL"),
+                firstNonBlank(System.getenv("DB_URL"), System.getenv("HMS_DB_URL"), null),
                 props.getProperty("db.url"),
                 DEFAULT_DB_URL);
         String username = firstNonBlank(
-                System.getenv("HMS_DB_USERNAME"),
-                System.getenv("HMS_DB_USER"),
+                firstNonBlank(System.getenv("DB_USERNAME"), System.getenv("DB_USER"), null),
+                firstNonBlank(System.getenv("HMS_DB_USERNAME"), System.getenv("HMS_DB_USER"), null),
                 props.getProperty("db.username"));
-        String password = System.getenv("HMS_DB_PASSWORD");
+        String password = System.getenv("DB_PASSWORD");
+        if (password == null) {
+            password = System.getenv("HMS_DB_PASSWORD");
+        }
         if (password == null) {
             password = props.getProperty("db.password");
         }
@@ -168,7 +171,7 @@ public class PatientDAO {
             throw new SQLException(
                     "Database credentials are not configured. Ensure Member 3's database.DBConnection "
                     + "is present, or configure config/db.properties (db.url, db.username, db.password) "
-                    + "or environment variables HMS_DB_USERNAME and HMS_DB_PASSWORD.");
+                    + "or environment variables DB_USERNAME/DB_PASSWORD (or HMS_DB_USERNAME/HMS_DB_PASSWORD).");
         }
 
         return openDirectConnection(url, username.trim(), password);
