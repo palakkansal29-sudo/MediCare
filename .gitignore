@@ -1,8 +1,12 @@
 out/
+out-test/
 lib/
+exports/
+imports/
 config/db.properties
 db.properties
 .env
 *.class
 billing_report*.csv
 billing_report*.txt
+
