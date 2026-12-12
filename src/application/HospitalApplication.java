@@ -93,57 +93,117 @@ public class HospitalApplication {
     }
 
     /**
-     * Core application lifecycle loop.
+     * Core application lifecycle loop with full 8-option navigation across all four
+     * MediCare modules and advanced Java subsystems.
      */
     public void runApplicationLoop() {
         boolean running = true;
         while (running) {
-            displayBanner();
-            System.out.println("1. Patient Management (Member 1)");
-            System.out.println("2. Doctor Management (Member 2)");
-            System.out.println("3. Appointment Management (Member 2)");
-            System.out.println("4. Billing Management (Member 3)");
-            System.out.println("0. Exit");
-            System.out.print("Enter your choice: ");
-
-            if (!this.scanner.hasNextLine()) {
-                System.out.println("\nInput stream closed. Shutting down...");
+            displayMainMenu();
+            Integer choice = readMenuChoice(1, 8);
+            if (choice == null) {
+                System.out.println("\nInput stream closed. Shutting down safely...");
                 break;
-            }
-            String raw = this.scanner.nextLine().trim();
-            int choice;
-            try {
-                choice = Integer.parseInt(raw);
-            } catch (NumberFormatException ex) {
-                System.out.println("Invalid input '" + raw + "'. Please enter a valid menu number.");
-                continue;
             }
 
             try {
                 switch (choice) {
                     case 1:
-                        PatientDAO.showPatientMenu(this.scanner);
+                        openPatientManagement();
                         break;
                     case 2:
-                        DoctorDAO.showDoctorMenu(this.scanner);
+                        openDoctorManagement();
                         break;
                     case 3:
-                        AppointmentDAO.showAppointmentMenu(this.scanner);
+                        openAppointmentManagement();
                         break;
                     case 4:
-                        BillingDAO.showBillingMenu(this.scanner);
+                        openBillingManagement();
                         break;
-                    case 0:
+                    case 5:
+                        openHospitalReports();
+                        break;
+                    case 6:
+                        openImportExportMenu();
+                        break;
+                    case 7:
+                        openProcessingStatusMenu();
+                        break;
+                    case 8:
                         running = false;
                         break;
                     default:
-                        System.out.println("Invalid choice. Please select a valid option.");
+                        System.out.println("Invalid choice. Please enter a number between 1 and 8.");
                 }
             } catch (HospitalException | IllegalArgumentException ex) {
                 System.out.println("Operation Error: " + ex.getMessage());
             } catch (Exception ex) {
                 LOGGER.log(Level.WARNING, "Unhandled module exception", ex);
                 System.out.println("Module error: " + ex.getMessage());
+            }
+        }
+    }
+
+    protected void openPatientManagement() {
+        PatientDAO.showPatientMenu(this.scanner);
+    }
+
+    protected void openDoctorManagement() {
+        DoctorDAO.showDoctorMenu(this.scanner);
+    }
+
+    protected void openAppointmentManagement() {
+        AppointmentDAO.showAppointmentMenu(this.scanner);
+    }
+
+    protected void openBillingManagement() {
+        BillingDAO.showBillingMenu(this.scanner);
+    }
+
+    protected void openHospitalReports() {
+        System.out.println("Hospital Reports subsystem will be available once ReportGenerator is attached.");
+    }
+
+    protected void openImportExportMenu() {
+        System.out.println("CSV Import/Export subsystem will be available once CSVManager is attached.");
+    }
+
+    protected void openProcessingStatusMenu() {
+        System.out.println("Appointment Processing Queue subsystem will be available once AppointmentQueue is attached.");
+    }
+
+    private void displayMainMenu() {
+        displayBanner();
+        System.out.println("1. Patient Management");
+        System.out.println("2. Doctor Management");
+        System.out.println("3. Appointment Management");
+        System.out.println("4. Billing Management");
+        System.out.println("5. Hospital Reports");
+        System.out.println("6. Import / Export Data");
+        System.out.println("7. Appointment Processing Status");
+        System.out.println("8. Exit");
+        System.out.print("\nEnter your choice: ");
+    }
+
+    protected Integer readMenuChoice(int min, int max) {
+        while (true) {
+            if (!this.scanner.hasNextLine()) {
+                return null;
+            }
+            String raw = this.scanner.nextLine().trim();
+            if (raw.isEmpty()) {
+                System.out.print("Input cannot be blank. Enter choice (" + min + "-" + max + "): ");
+                continue;
+            }
+            try {
+                int parsed = Integer.parseInt(raw);
+                if (parsed < min || parsed > max) {
+                    System.out.print("Choice out of range. Enter choice (" + min + "-" + max + "): ");
+                    continue;
+                }
+                return parsed;
+            } catch (NumberFormatException ex) {
+                System.out.print("Invalid numeric input '" + raw + "'. Enter choice (" + min + "-" + max + "): ");
             }
         }
     }
